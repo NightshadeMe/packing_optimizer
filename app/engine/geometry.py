@@ -3,7 +3,9 @@ Geometry module
 """
 
 from dataclasses import dataclass, field
+from typing import Optional
 from app.engine.optimizer import Solution
+from app.engine.pallet import PalletStack
 
 MARGIN = 40
 TICK   = 6
@@ -32,6 +34,18 @@ class ViewGeometry:
     base_rects:    list[Rect]
     title:         tuple[float, float, str]
     dim_lines:     list[DimLine] = field(default_factory=list)
+    # Optional override for the cell fill/border color (hex string, e.g.
+    # "#c0782e"). None means use the view's default (product-cell blue).
+    # Used by pallet views to render boxes in a distinct cardboard tone.
+    cell_color:    Optional[str] = None
+    # Optional rect that the view must fit when computing zoom/scale, in
+    # addition to the auto-computed bounding box of drawn items. Used by
+    # paired pallet views (front/side) to force an identical mm-per-pixel
+    # scale between them even though their true content widths differ
+    # (pallet length 1200mm vs width 800mm) — without this, each view
+    # would independently fitInView to its own aspect ratio and the same
+    # physical box height would render at different pixel heights in each.
+    fit_rect:      Optional[Rect] = None
 
 
 # ── dim helpers ───────────────────────────────────────────────────────────────
@@ -248,3 +262,176 @@ def compute_side_view(sol: Solution) -> ViewGeometry:
              f"Side View (YZ)  —  {sol.y_count} col(s)")
     return ViewGeometry(Rect(0, 0, yd, H),
                         cells, ghost_lines, filled_lines, base_rects, title, dim_lines)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Pallet stacking views — how the outer box (from the selected Solution) stacks
+# on a standard EURO pallet. These render at a coarser grain than the box
+# views above: each "cell" is a whole box (not a product), and the pallet
+# deck is drawn using the same base_rect styling as a divider base plate.
+#
+# The pallet's own footprint (1200 x 800mm) is fixed; the box grid is always
+# centered within it (both axes) since count_x/count_y are floor()'d and
+# rarely fill the pallet exactly.
+#
+# Front (1200mm wide canvas) and Side (800mm wide canvas) would, if fit
+# independently, end up at different mm-per-pixel scales — making the same
+# physical box height render at different pixel heights and the ground line
+# sit at different pixel rows in each view. To prevent that, both views set
+# fit_rect to the SAME size (pallet_length x pallet_max_height); the Side
+# view's true 800mm-wide content is drawn centered within that wider virtual
+# frame, so both views end up fit to an identical bounding box and therefore
+# an identical scale.
+# ══════════════════════════════════════════════════════════════════════════════
+
+PALLET_CELL_COLOR = "#c0782e"   # cardboard-box tone, distinct from product blue
+
+
+# ── Pallet Top View (XY) ──────────────────────────────────────────────────────
+
+def compute_pallet_top_view(stack: PalletStack) -> ViewGeometry:
+    pl, pw = stack.pallet_length, stack.pallet_width
+    bx, by = stack.box_x_dim, stack.box_y_dim
+
+    used_x = stack.count_x * bx
+    used_y = stack.count_y * by
+    off_x  = (pl - used_x) / 2.0
+    off_y  = (pw - used_y) / 2.0
+
+    cells = [
+        Rect(off_x + cx * bx, off_y + cy * by, bx, by)
+        for cx in range(stack.count_x)
+        for cy in range(stack.count_y)
+    ]
+
+    dim_lines = [
+        _dim_h(0, pl, pw + MARGIN * 0.7, f"X  {pl:.0f} mm"),
+        _dim_v(0, pw, -MARGIN * 0.7,     f"Y  {pw:.0f} mm"),
+    ]
+    title = (pl / 2, -MARGIN * 1.6,
+             f"Pallet Top View (XY)  —  {stack.count_x} × {stack.count_y} = "
+             f"{stack.count_x * stack.count_y} boxes/layer")
+    return ViewGeometry(Rect(0, 0, pl, pw),
+                        cells, [], [], [], title, dim_lines,
+                        cell_color=PALLET_CELL_COLOR)
+
+
+# ── Pallet Front View (XZ) ────────────────────────────────────────────────────
+#
+# The drawing canvas always spans the FULL pallet_max_height (not just the
+# achieved stack height). This means any unused headroom — from the layer
+# count being floor()'d — shows up naturally as empty space above the stack,
+# with a dashed ghost line marking where the actual stack top sits, rather
+# than needing separate off-canvas annotation.
+
+def compute_pallet_front_view(stack: PalletStack) -> ViewGeometry:
+    pl      = stack.pallet_length
+    H_env   = stack.pallet_max_height   # full canvas height = user's limit
+    deck_h  = stack.deck_height
+    box_h   = stack.box_height
+    bx      = stack.box_x_dim
+    cx      = stack.count_x
+
+    def scene_y(h):  # physical height above ground -> scene y (0 = top)
+        return H_env - h
+
+    # Center the visible row of boxes within the pallet length (requirement:
+    # boxes centered on the pallet when they don't fill it exactly). The deck
+    # itself always spans the FULL pallet length regardless of centering.
+    used_x = cx * bx
+    off_x  = (pl - used_x) / 2.0
+
+    cells        = []
+    filled_lines = []
+    base_rects   = []
+    ghost_lines  = []
+    dim_lines    = []
+
+    # Pallet deck at the bottom of the canvas — full pallet length
+    base_rects.append(Rect(0, scene_y(deck_h), pl, deck_h))
+    filled_lines.append((0, scene_y(deck_h), pl, scene_y(deck_h)))
+
+    for layer in range(stack.layers):
+        base_z      = deck_h + layer * box_h
+        f_layer_top = scene_y(base_z + box_h)
+
+        filled_lines.append((0, f_layer_top, pl, f_layer_top))
+        cells += [Rect(off_x + j * bx, f_layer_top, bx, box_h) for j in range(cx)]
+
+    # Dashed line marking the top of the achieved stack, if there's unused
+    # headroom up to the user's max-height limit.
+    if stack.stack_height < H_env:
+        stack_top_y = scene_y(stack.stack_height)
+        ghost_lines.append((0, stack_top_y, pl, stack_top_y))
+
+    dim_lines += [
+        _dim_h(0, pl,    -MARGIN * 0.7, f"X  {pl:.0f} mm"),
+        _dim_v(0, H_env, -MARGIN * 0.7, f"Z  {H_env:.0f} mm max"),
+    ]
+    title = (pl / 2, H_env + MARGIN * 0.6,
+             f"Pallet Front View (XZ)  —  {stack.layers} layer(s), "
+             f"{stack.stack_height:.0f}/{H_env:.0f} mm")
+    box_rect = Rect(0, 0, pl, H_env)
+    return ViewGeometry(box_rect,
+                        cells, ghost_lines, filled_lines, base_rects, title, dim_lines,
+                        cell_color=PALLET_CELL_COLOR,
+                        fit_rect=box_rect)
+
+
+# ── Pallet Side View (YZ) ─────────────────────────────────────────────────────
+#
+# Drawn at true 800mm pallet width, but centered within a VIRTUAL frame the
+# same width as the front view's pallet length (1200mm) — via fit_rect — so
+# both views end up scaled identically. See module-level comment above.
+
+def compute_pallet_side_view(stack: PalletStack) -> ViewGeometry:
+    pw            = stack.pallet_width
+    ref_width     = stack.pallet_length   # match front view's frame width
+    H_env         = stack.pallet_max_height
+    deck_h        = stack.deck_height
+    box_h         = stack.box_height
+    by            = stack.box_y_dim
+    cy            = stack.count_y
+
+    def scene_y(h):
+        return H_env - h
+
+    # Position of the TRUE 800mm-wide pallet outline within the wider
+    # 1200mm-wide virtual reference frame (centers the pallet in the frame).
+    outline_x = (ref_width - pw) / 2.0
+
+    # Center the visible row of boxes within the pallet width, same as front.
+    used_y  = cy * by
+    box_off = (pw - used_y) / 2.0
+    box_x0  = outline_x + box_off
+
+    cells        = []
+    filled_lines = []
+    base_rects   = []
+    ghost_lines  = []
+    dim_lines    = []
+
+    base_rects.append(Rect(outline_x, scene_y(deck_h), pw, deck_h))
+    filled_lines.append((outline_x, scene_y(deck_h), outline_x + pw, scene_y(deck_h)))
+
+    for layer in range(stack.layers):
+        base_z      = deck_h + layer * box_h
+        f_layer_top = scene_y(base_z + box_h)
+
+        filled_lines.append((outline_x, f_layer_top, outline_x + pw, f_layer_top))
+        cells += [Rect(box_x0 + j * by, f_layer_top, by, box_h) for j in range(cy)]
+
+    if stack.stack_height < H_env:
+        stack_top_y = scene_y(stack.stack_height)
+        ghost_lines.append((outline_x, stack_top_y, outline_x + pw, stack_top_y))
+
+    dim_lines += [
+        _dim_h(outline_x, outline_x + pw, -MARGIN * 0.7, f"Y  {pw:.0f} mm"),
+        _dim_v(0, H_env, outline_x - MARGIN * 0.7,        f"Z  {H_env:.0f} mm max"),
+    ]
+    title = (outline_x + pw / 2, H_env + MARGIN * 0.6,
+             f"Pallet Side View (YZ)  —  {stack.count_y} col(s)")
+    return ViewGeometry(Rect(outline_x, 0, pw, H_env),
+                        cells, ghost_lines, filled_lines, base_rects, title, dim_lines,
+                        cell_color=PALLET_CELL_COLOR,
+                        fit_rect=Rect(0, 0, ref_width, H_env))

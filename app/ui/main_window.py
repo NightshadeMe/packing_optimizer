@@ -10,7 +10,8 @@ from PySide6.QtGui import QFont
 from app.database.db import get_session
 from app.models.models import Box, Divider, LayerPad, PackagingSet, PackagingRule
 from app.engine.optimizer import run_optimizer, run_optimizer_exact_units, Solution
-from app.graphics.views import PackagingView, draw_solution
+from app.engine.pallet import compute_pallet_stack, PalletStack
+from app.graphics.views import PackagingView, draw_solution, draw_pallet_stack
 from app.ui.results_panel import ResultsPanel
 from app.ui.rules_dialog import RulesDialog
 from app.ui.sets_dialog import ManageSetsDialog, SaveSetDialog
@@ -24,6 +25,7 @@ class MainWindow(QMainWindow):
         self.resize(1500, 820)
         self._current_solution: Solution | None = None
         self._solutions: list[Solution] = []
+        self._current_pallet_stack: PalletStack | None = None
         self._build_ui()
         self._populate_combos()
         self._on_mode_changed()
@@ -52,6 +54,7 @@ class MainWindow(QMainWindow):
         self._build_filters_group()
         self._build_dimensions_group()
         self._build_material_group()
+        self._build_pallet_group()
         self._build_run_button()
         self._build_results_panel()
         self._build_action_buttons()
@@ -60,7 +63,9 @@ class MainWindow(QMainWindow):
         scroll.setWidget(left_widget)
         root.addWidget(scroll)
 
-        # ── Right panel: top view row 1, front+side row 2 ────────────────
+        # ── Right panel: 2 rows of 3 views ────────────────────────────────
+        # Row 1: the packaging solution (box + dividers) — top/front/side
+        # Row 2: pallet stacking of that box — top/front/side
         right = QWidget()
         views_layout = QVBoxLayout(right)
         views_layout.setContentsMargins(0, 0, 0, 0)
@@ -68,31 +73,42 @@ class MainWindow(QMainWindow):
 
         lbl_style = "font-weight:bold;color:#2c3e50;padding:2px 4px;"
 
-        # Row 1 — Top view full width
-        lbl_top = QLabel("Top View (XY)")
-        lbl_top.setStyleSheet(lbl_style)
-        lbl_top.setAlignment(Qt.AlignCenter)
-        views_layout.addWidget(lbl_top)
+        def _labeled_row(titles):
+            labels = QHBoxLayout()
+            for txt in titles:
+                lbl = QLabel(txt)
+                lbl.setStyleSheet(lbl_style)
+                lbl.setAlignment(Qt.AlignCenter)
+                labels.addWidget(lbl)
+            return labels
 
-        self._view_top = PackagingView("Top")
-        self._view_top.setMinimumHeight(260)
-        views_layout.addWidget(self._view_top, stretch=2)
+        # Row 1 — packaging solution views, side by side
+        views_layout.addLayout(
+            _labeled_row(("Top View (XY)", "Front View (XZ)", "Side View (YZ)")))
 
-        # Row 2 — Front + Side side by side
-        row2_labels = QHBoxLayout()
-        for txt in ("Front View (XZ)", "Side View (YZ)"):
-            lbl = QLabel(txt)
-            lbl.setStyleSheet(lbl_style)
-            lbl.setAlignment(Qt.AlignCenter)
-            row2_labels.addWidget(lbl)
-        views_layout.addLayout(row2_labels)
+        row1_views = QHBoxLayout()
+        row1_views.setSpacing(8)
+        self._view_top   = PackagingView("Top")
+        self._view_front = PackagingView("Front")
+        self._view_side  = PackagingView("Side")
+        for v in (self._view_top, self._view_front, self._view_side):
+            v.setMinimumHeight(220)
+            row1_views.addWidget(v)
+        views_layout.addLayout(row1_views, stretch=1)
+
+        # Row 2 — pallet stacking views, side by side
+        views_layout.addLayout(
+            _labeled_row(("Pallet Top View (XY)", "Pallet Front View (XZ)",
+                         "Pallet Side View (YZ)")))
 
         row2_views = QHBoxLayout()
         row2_views.setSpacing(8)
-        self._view_front = PackagingView("Front")
-        self._view_side  = PackagingView("Side")
-        row2_views.addWidget(self._view_front)
-        row2_views.addWidget(self._view_side)
+        self._view_pallet_top   = PackagingView("Pallet Top")
+        self._view_pallet_front = PackagingView("Pallet Front")
+        self._view_pallet_side  = PackagingView("Pallet Side")
+        for v in (self._view_pallet_top, self._view_pallet_front, self._view_pallet_side):
+            v.setMinimumHeight(220)
+            row2_views.addWidget(v)
         views_layout.addLayout(row2_views, stretch=1)
 
         root.addWidget(right, stretch=1)
@@ -176,6 +192,24 @@ class MainWindow(QMainWindow):
         layout.addWidget(QLabel("Box:"), 0, 0)
         self._box_combo = QComboBox()
         layout.addWidget(self._box_combo, 0, 1)
+
+        self._left.addWidget(grp)
+
+    def _build_pallet_group(self):
+        grp = QGroupBox("Pallet Settings")
+        layout = QGridLayout(grp)
+        layout.setSpacing(4)
+
+        layout.addWidget(QLabel("Pallet max. height (mm):"), 0, 0)
+        self._pallet_height_spin = QDoubleSpinBox()
+        self._pallet_height_spin.setRange(150, 3000)
+        self._pallet_height_spin.setDecimals(0)
+        self._pallet_height_spin.setValue(1050)
+        self._pallet_height_spin.setToolTip(
+            "Total stack height from the ground, including the ~144mm "
+            "EUR-pallet deck. Standard EURO pallet: 1200×800mm footprint.")
+        self._pallet_height_spin.valueChanged.connect(self._on_pallet_height_changed)
+        layout.addWidget(self._pallet_height_spin, 0, 1)
 
         self._left.addWidget(grp)
 
@@ -319,6 +353,41 @@ class MainWindow(QMainWindow):
         self._current_solution = sol
         self._save_set_btn.setEnabled(True)
         draw_solution(sol, self._view_top, self._view_front, self._view_side)
+        self._update_pallet_views()
+
+    def _on_pallet_height_changed(self):
+        # Recompute the pallet stack for the CURRENTLY selected box only —
+        # this does not re-run the packaging optimizer.
+        self._update_pallet_views()
+
+    def _update_pallet_views(self):
+        if self._current_solution is None:
+            for v in (self._view_pallet_top, self._view_pallet_front, self._view_pallet_side):
+                v.clear_view()
+            self._current_pallet_stack = None
+            return
+
+        pallet_max_height = self._pallet_height_spin.value()
+        stack = compute_pallet_stack(self._current_solution.box, pallet_max_height)
+        self._current_pallet_stack = stack
+
+        if stack is None:
+            # Box doesn't fit under the pallet height limit at all (e.g. box
+            # taller than the usable stacking height). Clear the views rather
+            # than showing stale or misleading geometry.
+            for v in (self._view_pallet_top, self._view_pallet_front, self._view_pallet_side):
+                v.clear_view()
+            return
+
+        # Note: no reset_zoom() call here. Like the box views, pallet views
+        # only auto-fit once — on their very first ever draw (handled by
+        # PackagingView's default _fit_on_next_draw=True). Re-fitting on
+        # every solution change or every height-field tick reintroduces the
+        # exact "zoom resets on every run" bug already fixed for box views.
+        # clear_view() (called above when stack is None) does re-arm the
+        # fit-once flag, so going from empty -> valid content still fits.
+        draw_pallet_stack(stack, self._view_pallet_top, self._view_pallet_front,
+                          self._view_pallet_side)
 
     # ── Dialogs ───────────────────────────────────────────────────────────────
 

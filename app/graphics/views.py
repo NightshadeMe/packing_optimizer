@@ -4,7 +4,11 @@ from PySide6.QtCore import Qt, QRectF
 
 from app.engine.geometry import ViewGeometry, DimLine
 from app.engine.optimizer import Solution
-from app.engine.geometry import compute_top_view, compute_front_view, compute_side_view
+from app.engine.pallet import PalletStack
+from app.engine.geometry import (
+    compute_top_view, compute_front_view, compute_side_view,
+    compute_pallet_top_view, compute_pallet_front_view, compute_pallet_side_view,
+)
 
 COLOR_BOX    = QColor("#2c3e50")
 COLOR_CELL   = QColor("#3498db")
@@ -70,16 +74,18 @@ class PackagingView(QGraphicsView):
         try:
             self._scene.clear()
 
+            cell_color = QColor(geo.cell_color) if geo.cell_color else COLOR_CELL
+
             pen_box    = QPen(COLOR_BOX,    2)
             pen_ghost  = QPen(COLOR_GHOST,  0.8, Qt.DashLine)
             pen_filled = QPen(COLOR_FILLED, 2.0, Qt.SolidLine)
-            pen_cell   = QPen(COLOR_CELL,   1)
+            pen_cell   = QPen(cell_color,   1)
             pen_dim    = QPen(COLOR_DIM,    1)
             pen_base   = QPen(COLOR_BASE,   1)
             base_brush = QBrush(QColor(COLOR_FILLED.red(), COLOR_FILLED.green(),
                                        COLOR_FILLED.blue(), 180))
             cell_brush = QBrush(QColor(
-                COLOR_CELL.red(), COLOR_CELL.green(), COLOR_CELL.blue(), CELL_ALPHA))
+                cell_color.red(), cell_color.green(), cell_color.blue(), CELL_ALPHA))
 
             font_title = QFont("Segoe UI", 8, QFont.Bold)
             font_dim   = QFont("Segoe UI", 7)
@@ -110,7 +116,11 @@ class PackagingView(QGraphicsView):
             t.setPos(tx - len(text) * 3.5, ty)
             t.setDefaultTextColor(COLOR_TITLE)
 
-            padded = self._scene.sceneRect().adjusted(-55, -65, 55, 45)
+            scene_rect = self._scene.sceneRect()
+            if geo.fit_rect is not None:
+                fr = geo.fit_rect
+                scene_rect = scene_rect.united(QRectF(fr.x, fr.y, fr.w, fr.h))
+            padded = scene_rect.adjusted(-55, -65, 55, 45)
             self._scene.setSceneRect(padded)
             self._content_rect = padded
 
@@ -162,3 +172,12 @@ def draw_solution(sol: Solution,
     top_view.draw(compute_top_view(sol))
     front_view.draw(compute_front_view(sol))
     side_view.draw(compute_side_view(sol))
+
+
+def draw_pallet_stack(stack: PalletStack,
+                      top_view: PackagingView,
+                      front_view: PackagingView,
+                      side_view: PackagingView):
+    top_view.draw(compute_pallet_top_view(stack))
+    front_view.draw(compute_pallet_front_view(stack))
+    side_view.draw(compute_pallet_side_view(stack))
