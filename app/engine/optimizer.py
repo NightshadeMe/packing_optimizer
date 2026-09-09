@@ -17,7 +17,14 @@ from app.models.models import Box, Divider, LayerPad, PackagingSet, PackagingRul
 from app.engine.validator import dividers_interlock
 from app.engine.constraints import apply_rules
 
-FIT_BUFFER = 3.0   # mm  (clearance applied to final fit check, NOT to multiplier)
+# Physical clearance enforced on every product-to-cell fit check, and on the
+# divider-length-vs-computed-span check. Previously declared but never
+# actually used anywhere (Fix #9) — now genuinely applied. Kept small (1mm)
+# since it's meant to guarantee "not a dead-exact fit", not act as a design
+# margin — a bigger required gap belongs in the product/divider dimensions
+# themselves, not baked into the engine.
+FIT_BUFFER = 1.0   # mm
+
 SNUG_TOLERANCE = 40.0  # mm — max allowed gap between div top and box layer ceiling
 
 
@@ -50,6 +57,21 @@ class Solution:
     x_box_dim: float = 0.0
     y_box_dim: float = 0.0
 
+    # Number of layer pads actually used in this solution (0 if layer_pad is
+    # None). Lid-aware (Fix: user-specified lid/pad rule): if the box has a
+    # lid, no pad is needed under the bottom-most layer (the box floor does
+    # that job), so pad_count == layers. Without a lid, a pad sits under AND
+    # on top of every layer, so pad_count == layers + 1.
+    pad_count: int = 0
+
+    # Vertical distance one layer "level" actually occupies (excluding pad
+    # thickness) — max(div_x.total_height, div_y.total_height). Kept
+    # separate from each divider's own total_height so the geometry layer
+    # can draw each axis's own divider band at its real height while still
+    # keeping both views' layer boundaries aligned with each other and with
+    # what the layer-count calculation actually used (Fix #3).
+    layer_pitch: float = 0.0
+
     score: float = 0.0
     from_set: bool = False
     set_name: Optional[str] = None
@@ -68,19 +90,25 @@ class Solution:
         l, w, h = self.orientation
         return f"{l:.0f}×{w:.0f}×{h:.0f}"
 
+    @property
+    def has_lid(self) -> bool:
+        return self.box.lid_code is not None
+
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def find_multiplier(step: float, product_dim: float) -> int:
+def find_multiplier(step: float, product_dim: float, buffer: float = FIT_BUFFER) -> int:
     """
-    Return the minimum number of slot-pitches needed to span product_dim.
-    Uses ceil(product_dim / step) so a product that exactly fills N slots
-    is not incorrectly bumped to N+1 due to FIT_BUFFER.
-    Physical clearance (FIT_BUFFER) is validated separately in _build_candidates.
+    Return the minimum number of slot-pitches needed to span product_dim
+    with at least `buffer` mm of clearance to spare. Uses
+    ceil((product_dim + buffer) / step): a product that exactly fills N
+    slots with zero buffer is bumped to N+1 slots so there is always some
+    physical clearance to actually insert/remove the product (Fix #9 —
+    FIT_BUFFER is now genuinely enforced, not just declared).
     """
     if step <= 0:
         return 1
-    return max(1, math.ceil(product_dim / step))
+    return max(1, math.ceil((product_dim + buffer) / step))
 
 
 def calc_slots(box_dim: float, end_step: float, step: float, slot_width: float) -> int:
@@ -93,10 +121,22 @@ def calc_slots(box_dim: float, end_step: float, step: float, slot_width: float) 
 
 def calc_count_and_offset(
     box_dim: float, end_step: float, step: float,
-    slot_width: float, multiplier: int
+    slot_width: float, multiplier: int, divider_length: float,
+    buffer: float = FIT_BUFFER,
 ) -> tuple[int, float, int]:
+    """
+    Fix #2 (Critical): previously the divider's own manufactured `length`
+    was only checked with a loose pre-filter ("fits under at least one of
+    the box's two horizontal dimensions") and never compared against how
+    much physical span the computed slot groups actually need. That let the
+    optimizer recommend e.g. a divider with a 289mm manufactured length to
+    carry slot groups spanning ~535mm — physically impossible.
+
+    Now: after computing how many groups (`count`) fit, we compute the real
+    physical span those groups require and reject the combination if the
+    divider isn't actually long enough (minus a small buffer) to carry it.
+    """
     total_slots = calc_slots(box_dim, end_step, step, slot_width)
-    # Correct group pitch: multiplier full slot pitches (step + slot_width each)
     group_pitch = multiplier * (step + slot_width)
     usable = box_dim - 2 * end_step
 
@@ -107,10 +147,75 @@ def calc_count_and_offset(
     if count <= 0:
         return 0, 0.0, total_slots
 
+    required_span = count * group_pitch + slot_width
+    if divider_length < required_span - buffer:
+        return 0, 0.0, total_slots
+
     # Symmetric offset: equal margin on both sides including closing divider slot_width
-    # offset = (box_dim - count*group_pitch - slot_width) / 2 - end_step
     offset = (box_dim - count * group_pitch - slot_width) / 2.0 - end_step
     return count, offset, total_slots
+
+
+def max_layers(box_height: float, layer_pitch: float, pad_thickness: float, has_lid: bool) -> int:
+    """
+    Fix #1 (Critical): the previous version computed
+    `int(box.height // div_x.total_height)` and never accounted for the
+    layer pads physically inserted between (and, without a lid, on top of)
+    each layer — it could recommend a stack physically taller than the box.
+
+    - No lid: a pad sits under AND on top of every layer -> pad_count = layers+1
+        layers*layer_pitch + (layers+1)*pad_thickness <= box_height
+    - Has lid (user-specified rule): the box floor already does the bottom
+      pad's job, so no pad is needed under the first layer -> pad_count = layers
+        layers*(layer_pitch+pad_thickness) <= box_height
+    """
+    if layer_pitch <= 0:
+        return 0
+    if pad_thickness <= 0:
+        return max(0, int(box_height // layer_pitch))
+
+    pitch = layer_pitch + pad_thickness
+    budget = box_height if has_lid else (box_height - pad_thickness)
+    if budget <= 0:
+        return 0
+    return max(0, int(budget // pitch))
+
+
+def _pad_fit_score(pad: LayerPad, box: Box) -> Optional[float]:
+    """
+    Wasted footprint area (mm²) if `pad` is placed under `box`'s contents,
+    trying both orientations (a flat pad can be rotated 90°). Returns None
+    if it doesn't fit in either orientation, or if the pad has no recorded
+    dimensions (Fix #4 — pads with unknown length/width are never
+    auto-selected; see database/db.py migration notes for why some
+    existing rows may still be unset after upgrade).
+    """
+    if pad.length is None or pad.width is None:
+        return None
+    options = []
+    if pad.length <= box.length and pad.width <= box.width:
+        options.append((box.length - pad.length) * (box.width - pad.width))
+    if pad.length <= box.width and pad.width <= box.length:
+        options.append((box.width - pad.length) * (box.length - pad.width))
+    return min(options) if options else None
+
+
+def _select_pad(layer_pads: list[LayerPad], box: Box) -> Optional[LayerPad]:
+    """
+    Fix #4 (High): previously always `layer_pads[0]` regardless of the box
+    — e.g. a 380x280mm pad would get attached to a 585x385mm box. Now picks
+    the best *fitting* pad (least wasted footprint area, cheapest as
+    tie-break), or None if nothing in the catalog actually fits.
+    """
+    scored = []
+    for p in layer_pads:
+        fit = _pad_fit_score(p, box)
+        if fit is not None:
+            scored.append((fit, p.material_cost, p))
+    if not scored:
+        return None
+    scored.sort(key=lambda t: (t[0], t[1]))
+    return scored[0][2]
 
 
 def _score_candidates(candidates: list[Solution]) -> None:
@@ -146,24 +251,26 @@ def _build_candidates(
     rules: list[PackagingRule],
 ) -> list[Solution]:
     """
-    Core loop: enumerate all (box, div_x, div_y, orientation) combinations,
-    apply rules, return unranked candidate list.
+    Core loop: enumerate all (box, div_x, div_y, orientation, pad option)
+    combinations, apply rules, return unranked candidate list.
     """
     candidates: list[Solution] = []
 
     set_lookup: dict[tuple, PackagingSet] = {}
     for s in saved_sets:
-        # Match on box + both dividers + total_units + vertical_layers.
-        # This is unambiguous: regardless of how expected_x/y_dividers were
-        # entered, total_units and layers uniquely identify the grid.
-        # Store two keys to handle the div_x/div_y axis-swap from rotation.
+        # Match on box + both dividers + pad + total_units + vertical_layers.
+        # Fix #5 (High): pad identity is now part of the key — previously a
+        # candidate could be badged "matches saved set X" while silently
+        # carrying a different pad than the one X actually specifies.
         key_normal  = (s.box_code, s.box_revision,
                        s.divider_x_code, s.divider_x_revision,
                        s.divider_y_code, s.divider_y_revision,
+                       s.layer_pad_code, s.layer_pad_revision,
                        s.total_units, s.vertical_layers)
         key_rotated = (s.box_code, s.box_revision,
                        s.divider_y_code, s.divider_y_revision,
                        s.divider_x_code, s.divider_x_revision,
+                       s.layer_pad_code, s.layer_pad_revision,
                        s.total_units, s.vertical_layers)
         if key_normal not in set_lookup:
             set_lookup[key_normal]  = s
@@ -185,25 +292,27 @@ def _build_candidates(
         if not valid_pairs:
             continue
 
-        pad = layer_pads[0] if layer_pads else None
+        # Best-fitting pad for this box's footprint, if any fits at all.
+        # We always also consider "no pad" as a distinct, legitimate
+        # candidate (not every design needs a foam layer pad between
+        # dividers) — the two are scored independently and let the ranking
+        # + saved-set matching sort out which one is actually correct for
+        # a given design. See the accompanying write-up for the tradeoff
+        # this implies for scoring.
+        best_pad = _select_pad(layer_pads, box)
+        pad_options: list[Optional[LayerPad]] = [None] if best_pad is None else [None, best_pad]
+
+        has_lid = box.lid_code is not None
 
         for div_x, div_y in valid_pairs:
-            # y_count and x_count are not known yet at this point;
-            # set matching is deferred to after counts are computed.
-            matched_set = None
-
             tested_orientations: set = set()
             tested_results: set = set()
 
             for perm in permutations((prod_l, prod_w, prod_h)):
                 p_l, p_w, p_h = perm
 
-                # FIX 3: try both axis assignments for each product orientation.
-                # "Normal"  — div_x slots run along box.length, div_y along box.width
-                # "Rotated" — div_x slots run along box.width,  div_y along box.length
-                # This lets the optimizer find solutions like 3×7 that only exist
-                # when the divider assembly is rotated 90° inside the box.
-                # Try both axis assignments:
+                # FIX 3 (pre-existing): try both axis assignments for each
+                # product orientation.
                 #   normal  — div_x slots run along box.length, div_y along box.width
                 #   rotated — div_x slots run along box.width,  div_y along box.length
                 # In both cases x_box_dim = box.length and y_box_dim = box.width so
@@ -219,123 +328,136 @@ def _build_candidates(
                     mx = find_multiplier(div_x.step_interval, p_l)
                     my = find_multiplier(div_y.step_interval, p_w)
 
-                    # ceil(dim/step) already picks the minimum number of slots that
-                    # span the product. step_interval is the designed cell width, so
-                    # a product that exactly fills N slots is valid (0mm gap is fine).
-                    # No additional FIT_BUFFER post-check is needed here.
-
                     x_count, x_off, x_slots = calc_count_and_offset(
                         calc_x_dim, div_x.end_step_length,
-                        div_x.step_interval, div_x.slot_width, mx)
+                        div_x.step_interval, div_x.slot_width, mx,
+                        divider_length=div_x.length)
                     y_count, y_off, y_slots = calc_count_and_offset(
                         calc_y_dim, div_y.end_step_length,
-                        div_y.step_interval, div_y.slot_width, my)
+                        div_y.step_interval, div_y.slot_width, my,
+                        divider_length=div_y.length)
 
                     if x_count <= 0 or y_count <= 0:
                         continue
 
-                    layer_height = div_x.total_height
-                    if layer_height <= 0:
+                    # Fix #3: div_x/div_y are not required to share the same
+                    # total_height (dividers_interlock only checks
+                    # base_height/slot_depth compatibility) — your own data
+                    # has pairs that differ (e.g. 105mm vs 115mm). The
+                    # STACKING pitch (how much vertical space one layer
+                    # level consumes, and where the next layer's base sits)
+                    # is bounded by whichever divider is TALLER — that's
+                    # what would physically collide with the layer above.
+                    # The PRODUCT's clearance within the cell is bounded by
+                    # whichever divider is SHORTER — that's the lowest
+                    # "ceiling" the product must actually clear.
+                    layer_pitch  = max(div_x.total_height, div_y.total_height)
+                    cell_ceiling = min(div_x.total_height, div_y.total_height)
+                    if layer_pitch <= 0:
                         continue
 
-                    # FIX 2: product height must fit within the full cell height
-                    # (div_x.total_height), NOT the interlock slot_depth.
-                    # slot_depth is the depth of the cut where the two dividers
-                    # interlock with each other — it is NOT the product cell height.
-                    if p_h > div_x.total_height:
+                    if p_h > cell_ceiling - FIT_BUFFER:
                         continue
 
-                    layers = int(box.height // layer_height)
-                    if layers <= 0:
-                        continue
+                    for pad in pad_options:
+                        pad_thickness = pad.thickness if pad else 0.0
+                        layers = max_layers(box.height, layer_pitch, pad_thickness, has_lid)
+                        if layers <= 0:
+                            continue
 
-                    # Snug-fit: divider height should be close to box_height/layers
-                    ideal_div_h = box.height / layers
-                    if abs(div_x.total_height - ideal_div_h) > SNUG_TOLERANCE:
-                        continue
+                        # Snug-fit: divider height should be close to box_height/layers
+                        ideal_div_h = box.height / layers
+                        if abs(layer_pitch - ideal_div_h) > SNUG_TOLERANCE:
+                            continue
 
-                    total_units = x_count * y_count * layers
+                        total_units = x_count * y_count * layers
 
-                    # Match using total_units + layers — unambiguous regardless
-                    # of how expected divider counts were entered in the set.
-                    _set_key = (box.item_code, box.revision,
-                                div_x.item_code, div_x.revision,
-                                div_y.item_code, div_y.revision,
-                                total_units, layers)
-                    matched_set = set_lookup.get(_set_key)
+                        pad_code = pad.item_code if pad else None
+                        pad_rev  = pad.revision if pad else None
 
-                    result_sig = (box.item_code, box.revision,
-                                  div_x.item_code, div_x.revision,
-                                  div_y.item_code, div_y.revision,
-                                  x_count, y_count, layers, axis_tag)
-                    if result_sig in tested_results:
-                        continue
-                    tested_results.add(result_sig)
+                        _set_key = (box.item_code, box.revision,
+                                    div_x.item_code, div_x.revision,
+                                    div_y.item_code, div_y.revision,
+                                    pad_code, pad_rev,
+                                    total_units, layers)
+                        matched_set = set_lookup.get(_set_key)
 
-                    lid_cost  = box.lid.material_cost if box.lid else 0.0
-                    pad_count = layers + 1  # one pad per layer + one on top
-                    pad_cost  = (pad.material_cost * pad_count) if pad else 0.0
-                    total_mat = (box.material_cost + lid_cost
-                                 + div_x.material_cost * y_count
-                                 + div_y.material_cost * x_count
-                                 + pad_cost)
-                    cpu = total_mat / total_units if total_units > 0 else float("inf")
+                        result_sig = (box.item_code, box.revision,
+                                      div_x.item_code, div_x.revision,
+                                      div_y.item_code, div_y.revision,
+                                      x_count, y_count, layers, axis_tag, pad_code)
+                        if result_sig in tested_results:
+                            continue
+                        tested_results.add(result_sig)
 
-                    total_weight: Optional[float] = None
-                    if prod_weight_g is not None:
-                        pad_w = (pad.material_weight * pad_count) if pad else 0.0
-                        total_weight = (
-                            box.material_weight
-                            + div_x.material_weight * y_count
-                            + div_y.material_weight * x_count
-                            + pad_w
-                            + prod_weight_g * total_units
-                        )
+                        lid_cost  = box.lid.material_cost if box.lid else 0.0
+                        # Lid-aware pad count (user-specified rule): no
+                        # bottom pad needed when the box has a lid.
+                        pad_count = (layers if has_lid else layers + 1) if pad else 0
+                        pad_cost  = (pad.material_cost * pad_count) if pad else 0.0
+                        total_mat = (box.material_cost + lid_cost
+                                     + div_x.material_cost * y_count
+                                     + div_y.material_cost * x_count
+                                     + pad_cost)
+                        cpu = total_mat / total_units if total_units > 0 else float("inf")
 
-                    if not apply_rules(rules, total_units, total_weight):
-                        continue
+                        total_weight: Optional[float] = None
+                        if prod_weight_g is not None:
+                            pad_w = (pad.material_weight * pad_count) if pad else 0.0
+                            total_weight = (
+                                box.material_weight
+                                + div_x.material_weight * y_count
+                                + div_y.material_weight * x_count
+                                + pad_w
+                                + prod_weight_g * total_units
+                            )
 
-                    # For rotated solutions, swap x/y fields so the Solution
-                    # always presents div_x running along box.length.
-                    # Also swap p_l<->p_w in orientation so the stored (p_l, p_w)
-                    # always matches (X-axis product dim, Y-axis product dim).
-                    if axis_tag == "rotated":
-                        s_div_x, s_div_y = div_y, div_x
-                        s_mx, s_my = my, mx
-                        s_xc, s_yc = y_count, x_count
-                        s_xoff, s_yoff = y_off, x_off
-                        s_xsl, s_ysl = y_slots, x_slots
-                        s_dx_rev = div_y.revision
-                        s_dy_rev = div_x.revision
-                        s_orientation = (p_w, p_l, p_h)  # swap: p_w now runs along X
-                    else:
-                        s_div_x, s_div_y = div_x, div_y
-                        s_mx, s_my = mx, my
-                        s_xc, s_yc = x_count, y_count
-                        s_xoff, s_yoff = x_off, y_off
-                        s_xsl, s_ysl = x_slots, y_slots
-                        s_dx_rev = div_x.revision
-                        s_dy_rev = div_y.revision
-                        s_orientation = perm
+                        if not apply_rules(rules, total_units, total_weight):
+                            continue
 
-                    candidates.append(Solution(
-                        box=box, div_x=s_div_x, div_y=s_div_y, layer_pad=pad,
-                        orientation=s_orientation,
-                        x_multiplier=s_mx, y_multiplier=s_my,
-                        x_count=s_xc, y_count=s_yc,
-                        x_offset=s_xoff, y_offset=s_yoff,
-                        x_slots_total=s_xsl, y_slots_total=s_ysl,
-                        layers=layers, total_units=total_units,
-                        x_box_dim=box.length, y_box_dim=box.width,
-                        cost_per_unit=cpu,
-                        total_weight_g=total_weight,
-                        from_set=matched_set is not None,
-                        set_name=matched_set.name if matched_set else None,
-                        box_revision=box.revision,
-                        div_x_revision=s_dx_rev,
-                        div_y_revision=s_dy_rev,
-                        layer_pad_revision=pad.revision if pad else None,
-                    ))
+                        # For rotated solutions, swap x/y fields so the Solution
+                        # always presents div_x running along box.length.
+                        # Also swap p_l<->p_w in orientation so the stored (p_l, p_w)
+                        # always matches (X-axis product dim, Y-axis product dim).
+                        if axis_tag == "rotated":
+                            s_div_x, s_div_y = div_y, div_x
+                            s_mx, s_my = my, mx
+                            s_xc, s_yc = y_count, x_count
+                            s_xoff, s_yoff = y_off, x_off
+                            s_xsl, s_ysl = y_slots, x_slots
+                            s_dx_rev = div_y.revision
+                            s_dy_rev = div_x.revision
+                            s_orientation = (p_w, p_l, p_h)  # swap: p_w now runs along X
+                        else:
+                            s_div_x, s_div_y = div_x, div_y
+                            s_mx, s_my = mx, my
+                            s_xc, s_yc = x_count, y_count
+                            s_xoff, s_yoff = x_off, y_off
+                            s_xsl, s_ysl = x_slots, y_slots
+                            s_dx_rev = div_x.revision
+                            s_dy_rev = div_y.revision
+                            s_orientation = perm
+
+                        candidates.append(Solution(
+                            box=box, div_x=s_div_x, div_y=s_div_y, layer_pad=pad,
+                            orientation=s_orientation,
+                            x_multiplier=s_mx, y_multiplier=s_my,
+                            x_count=s_xc, y_count=s_yc,
+                            x_offset=s_xoff, y_offset=s_yoff,
+                            x_slots_total=s_xsl, y_slots_total=s_ysl,
+                            layers=layers, total_units=total_units,
+                            x_box_dim=box.length, y_box_dim=box.width,
+                            pad_count=pad_count,
+                            layer_pitch=layer_pitch,
+                            cost_per_unit=cpu,
+                            total_weight_g=total_weight,
+                            from_set=matched_set is not None,
+                            set_name=matched_set.name if matched_set else None,
+                            box_revision=box.revision,
+                            div_x_revision=s_dx_rev,
+                            div_y_revision=s_dy_rev,
+                            layer_pad_revision=pad_rev,
+                        ))
 
     return candidates
 

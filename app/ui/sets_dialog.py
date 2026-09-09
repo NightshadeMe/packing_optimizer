@@ -5,8 +5,10 @@ Sets Manager
 - Add set manually (pick box + div_x + div_y + optional pad)
 - Edit: name, description, expected quantities, layer pad
 - Delete (hard delete — sets don't gate material deletion)
-- Revision-outdated badge when a newer active revision exists
+- Revision status badge: Current / Outdated / Unavailable
 """
+
+import re
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel,
@@ -15,10 +17,12 @@ from PySide6.QtWidgets import (
     QDialogButtonBox, QWidget
 )
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 
-from app.database.db import get_session
+from app.database.db import get_session, safe_commit
 from app.models.models import Box, Divider, LayerPad, PackagingSet
-from app.engine.optimizer import Solution
+from app.engine.optimizer import Solution, max_layers
+from app.engine.validator import dividers_interlock
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -29,6 +33,17 @@ def _item(text: str) -> QTableWidgetItem:
     return i
 
 
+def _natural_key(rev: str):
+    """
+    Fix #10: plain string sort ranks "REV-A9" above "REV-A10" (since '9' >
+    '1' lexicographically). Split into alternating text/number runs and
+    compare numeric runs as integers so "REV-A10" correctly sorts after
+    "REV-A9".
+    """
+    return [int(tok) if tok.isdigit() else tok.lower()
+            for tok in re.split(r'(\d+)', rev)]
+
+
 def _latest_revision(session, model, item_code: str) -> str | None:
     """Return revision of newest active record for item_code, or None."""
     rows = (session.query(model)
@@ -36,26 +51,54 @@ def _latest_revision(session, model, item_code: str) -> str | None:
             .all())
     if not rows:
         return None
-    return sorted(rows, key=lambda r: r.revision)[-1].revision
+    return sorted(rows, key=lambda r: _natural_key(r.revision))[-1].revision
 
 
-def _is_outdated(session, ps: PackagingSet) -> bool:
-    """True if any material in the set has a newer active revision."""
-    latest_box = _latest_revision(session, Box, ps.box_code)
-    latest_dx  = _latest_revision(session, Divider, ps.divider_x_code)
-    latest_dy  = _latest_revision(session, Divider, ps.divider_y_code)
-    outdated = False
-    if latest_box and latest_box != ps.box_revision:
-        outdated = True
-    if latest_dx and latest_dx != ps.divider_x_revision:
-        outdated = True
-    if latest_dy and latest_dy != ps.divider_y_revision:
-        outdated = True
-    if ps.layer_pad_code and ps.layer_pad_revision:
-        latest_pad = _latest_revision(session, LayerPad, ps.layer_pad_code)
-        if latest_pad and latest_pad != ps.layer_pad_revision:
-            outdated = True
-    return outdated
+def _material_status(session, ps: PackagingSet) -> str:
+    """
+    Fix #12: previously a fully-deactivated material (no active revision at
+    all — not just an older one) was silently treated as "current" because
+    _latest_revision returned None and the old check short-circuited past
+    it. That's wrong: the optimizer only ever loads active=True materials,
+    so a set referencing a retired part can never be matched again — it
+    should read as unavailable, not current.
+
+    Returns one of: "current" | "outdated" | "unavailable".
+    "unavailable" wins over "outdated" if both apply to different parts.
+    """
+    def check(model, code, rev):
+        if not code:
+            return "current"   # nothing to check, e.g. no pad on this set
+        latest = _latest_revision(session, model, code)
+        if latest is None:
+            return "unavailable"
+        return "current" if latest == rev else "outdated"
+
+    statuses = [
+        check(Box, ps.box_code, ps.box_revision),
+        check(Divider, ps.divider_x_code, ps.divider_x_revision),
+        check(Divider, ps.divider_y_code, ps.divider_y_revision),
+    ]
+    if ps.layer_pad_code:
+        statuses.append(check(LayerPad, ps.layer_pad_code, ps.layer_pad_revision))
+
+    if "unavailable" in statuses:
+        return "unavailable"
+    if "outdated" in statuses:
+        return "outdated"
+    return "current"
+
+
+_STATUS_LABEL = {
+    "current":     "✓ Current",
+    "outdated":    "⚠ Outdated",
+    "unavailable": "⛔ Unavailable",
+}
+_STATUS_COLOR = {
+    "current":     None,  # default
+    "outdated":    Qt.darkYellow,
+    "unavailable": QColor("#c0392b"),
+}
 
 
 # ── Manage Sets dialog ────────────────────────────────────────────────────────
@@ -96,14 +139,13 @@ class ManageSetsDialog(QDialog):
         session = get_session()
         sets = session.query(PackagingSet).filter_by(active=True).all()
         for s in sets:
-            outdated = _is_outdated(session, s)
-            self._add_row(s, outdated)
+            status = _material_status(session, s)
+            self._add_row(s, status)
         session.close()
 
-    def _add_row(self, s: PackagingSet, outdated: bool):
+    def _add_row(self, s: PackagingSet, status: str):
         row = self._table.rowCount()
         self._table.insertRow(row)
-        status = "⚠ Outdated" if outdated else "✓ Current"
         for col, val in enumerate([
             s.name, s.box_code, s.box_revision,
             s.divider_x_code, s.divider_y_code,
@@ -112,11 +154,11 @@ class ManageSetsDialog(QDialog):
             str(s.expected_x_dividers or "—"),
             str(s.expected_y_dividers or "—"),
             str(s.expected_pads or "—"),
-            status,
+            _STATUS_LABEL[status],
         ]):
             item = _item(val)
-            if outdated and col == 11:
-                item.setForeground(Qt.darkYellow)
+            if col == 11 and _STATUS_COLOR[status] is not None:
+                item.setForeground(_STATUS_COLOR[status])
             self._table.setItem(row, col, item)
 
         sid = s.set_id
@@ -153,8 +195,10 @@ class ManageSetsDialog(QDialog):
         s = session.get(PackagingSet, set_id)
         if s:
             session.delete(s)
-            session.commit()
-        session.close()
+            if not safe_commit(session, self):
+                return
+        else:
+            session.close()
         self._load()
 
 
@@ -249,6 +293,67 @@ class SetEditDialog(QDialog):
         btns.rejected.connect(self.reject)
         form.addRow(btns)
 
+    def _sanity_check_new_set(self, box: Box, dx: Divider, dy: Divider) -> bool:
+        """
+        Fix #11 (adapted): a manually-created set has no product dimensions
+        recorded, so we can't recompute an achievable grid the way the
+        optimizer would (that needs a product L/W to pick a slot
+        multiplier). What we CAN check without a product:
+          - the two dividers actually interlock at all (previously
+            unchecked in this dialog — you could save a physically
+            impossible pair);
+          - the entered layer count doesn't exceed what's physically
+            possible given box height, divider height(s), pad thickness,
+            and the lid rule (Fix #1's max_layers, the same formula the
+            optimizer itself now uses);
+          - the entered "Expected pads" matches what the lid rule implies
+            for the entered layer count.
+        These are warnings, not hard blocks — returns False only if the
+        user chooses not to proceed after seeing them.
+        """
+        problems = []
+
+        if not dividers_interlock(dx, dy):
+            problems.append(
+                f"Divider {dx.item_code} (X) and {dy.item_code} (Y) do not "
+                f"interlock (base_height/slot_depth mismatch beyond tolerance).")
+
+        pad_data = self._pad_combo.currentData()
+        pad = None
+        if pad_data:
+            session = get_session()
+            pad = session.get(LayerPad, pad_data)
+            session.close()
+
+        has_lid = box.lid_code is not None
+        layer_pitch = max(dx.total_height, dy.total_height)
+        pad_thickness = pad.thickness if pad else 0.0
+        possible = max_layers(box.height, layer_pitch, pad_thickness, has_lid)
+        entered_layers = self._layers.value()
+        if entered_layers and entered_layers > possible:
+            problems.append(
+                f"{entered_layers} layers entered, but box height "
+                f"({box.height:.0f}mm), divider height ({layer_pitch:.0f}mm) "
+                f"and pad thickness ({pad_thickness:.0f}mm{' — has lid' if has_lid else ''}) "
+                f"only physically allow up to {possible}.")
+
+        if entered_layers:
+            expected_pad_count = (entered_layers if has_lid else entered_layers + 1) if pad else 0
+            if self._exp_p.value() and self._exp_p.value() != expected_pad_count:
+                problems.append(
+                    f"Expected pads = {self._exp_p.value()}, but for "
+                    f"{entered_layers} layers {'with' if pad else 'without'} a pad and "
+                    f"{'a lid' if has_lid else 'no lid'}, it should be {expected_pad_count}.")
+
+        if not problems:
+            return True
+
+        msg = "This set looks physically inconsistent:\n\n" + "\n".join(f"• {p}" for p in problems)
+        msg += "\n\nSave anyway?"
+        return QMessageBox.warning(
+            self, "Check set", msg,
+            QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes
+
     def _save(self):
         session = get_session()
         ps = self._ps
@@ -261,6 +366,12 @@ class SetEditDialog(QDialog):
             box_data = self._box_combo.currentData()
             dx_data  = self._dx_combo.currentData()
             dy_data  = self._dy_combo.currentData()
+            box = session.get(Box, box_data)
+            dx  = session.get(Divider, dx_data)
+            dy  = session.get(Divider, dy_data)
+            if not self._sanity_check_new_set(box, dx, dy):
+                session.close()
+                return
             ps = PackagingSet(
                 name=self._name.text().strip(),
                 description=self._desc.text().strip() or None,
@@ -282,8 +393,8 @@ class SetEditDialog(QDialog):
         ps.expected_x_dividers = self._exp_x.value() or None
         ps.expected_y_dividers = self._exp_y.value() or None
         ps.expected_pads       = self._exp_p.value() or None
-        session.commit()
-        session.close()
+        if not safe_commit(session, self):
+            return
         self.accept()
 
 
@@ -314,6 +425,7 @@ class SaveSetDialog(QDialog):
         form.addRow("Orientation:", _ro(sol.orientation_label))
         form.addRow("Grid:",        _ro(f"{sol.x_count} × {sol.y_count} × {sol.layers} layers"))
         form.addRow("Total units:", _ro(str(sol.total_units)))
+        form.addRow("Layer pad:",   _ro(sol.layer_pad.item_code if sol.layer_pad else "None"))
 
         self._name = QLineEdit()
         self._name.setPlaceholderText("e.g. Standard small box config")
@@ -323,7 +435,10 @@ class SaveSetDialog(QDialog):
         self._exp_y = QSpinBox(); self._exp_y.setRange(0,9999)
         self._exp_y.setValue(sol.x_count)   # num y-dividers = x_count cols
         self._exp_p = QSpinBox(); self._exp_p.setRange(0,9999)
-        self._exp_p.setValue(sol.layers + 1)  # one pad per layer + top
+        # Fix (lid rule): sol.pad_count already accounts for "no bottom pad
+        # when the box has a lid" — was previously hard-coded sol.layers+1
+        # regardless of lid.
+        self._exp_p.setValue(sol.pad_count)
 
         form.addRow("Name:", self._name)
         form.addRow("Description:", self._desc)
@@ -363,6 +478,6 @@ class SaveSetDialog(QDialog):
             expected_pads=self._exp_p.value() or None,
         )
         session.add(ps)
-        session.commit()
-        session.close()
+        if not safe_commit(session, self):
+            return
         self.accept()

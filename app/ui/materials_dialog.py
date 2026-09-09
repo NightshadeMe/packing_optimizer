@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 
-from app.database.db import get_session
+from app.database.db import get_session, safe_commit
 from app.models.models import Box, BoxLid, Divider, LayerPad, PackagingSet
 
 
@@ -137,8 +137,10 @@ class BoxTab(QWidget):
         b = session.get(Box, key)
         if b:
             b.active = False
-            session.commit()
-        session.close()
+            if not safe_commit(session, self):
+                return
+        else:
+            session.close()
         self.refresh()
 
 
@@ -209,9 +211,16 @@ class BoxEditDialog(QDialog):
     def _save(self):
         session = get_session()
         b = self._box
-        if b is None:
-            b = Box(item_code=self._code.text().strip(),
-                    revision=self._rev.text().strip(),
+        is_new = b is None
+        if is_new:
+            code = self._code.text().strip()
+            rev  = self._rev.text().strip()
+            if session.get(Box, (code, rev)) is not None:
+                session.close()
+                QMessageBox.warning(self, "Save failed",
+                    f"Box {code} Rev {rev} already exists.")
+                return
+            b = Box(item_code=code, revision=rev,
                     length=self._l.value(), width=self._w.value(),
                     height=self._h.value())
             session.add(b)
@@ -225,8 +234,8 @@ class BoxEditDialog(QDialog):
         b.active          = self._active.isChecked()
         b.description     = self._desc.text().strip() or None
         b.lid_code        = self._lid_combo.currentData()
-        session.commit()
-        session.close()
+        if not safe_commit(session, self):
+            return
         self.accept()
 
 
@@ -306,8 +315,10 @@ class DividerTab(QWidget):
         d = session.get(Divider, key)
         if d:
             d.active = False
-            session.commit()
-        session.close()
+            if not safe_commit(session, self):
+                return
+        else:
+            session.close()
         self.refresh()
 
 
@@ -373,10 +384,18 @@ class DividerEditDialog(QDialog):
     def _save(self):
         session = get_session()
         d = self._div
-        if d is None:
+        is_new = d is None
+        if is_new:
+            code = self._code.text().strip()
+            rev  = self._rev.text().strip()
+            if session.get(Divider, (code, rev)) is not None:
+                session.close()
+                QMessageBox.warning(self, "Save failed",
+                    f"Divider {code} Rev {rev} already exists.")
+                return
             d = Divider(
-                item_code=self._code.text().strip(),
-                revision=self._rev.text().strip(),
+                item_code=code,
+                revision=rev,
                 axis=self._axis.currentText(),
                 length=self._len.value(),
                 step_interval=self._step.value(),
@@ -396,15 +415,18 @@ class DividerEditDialog(QDialog):
         d.is_esd          = self._esd.isChecked()
         d.active          = self._active.isChecked()
         d.description     = self._desc.text().strip() or None
-        session.commit()
-        session.close()
+        if not safe_commit(session, self):
+            return
         self.accept()
 
 
 # ── Layer Pad tab ─────────────────────────────────────────────────────────────
 
 class LayerPadTab(QWidget):
-    COLS = ["Code", "Description", "Rev", "Thickness", "Cost €", "Weight g", "Active", "Edit", "Del"]
+    # Length/Width added (Fix #4 — footprint-aware pad selection needs
+    # somewhere to record a pad's actual size).
+    COLS = ["Code", "Description", "Rev", "Thickness", "Length", "Width",
+            "Cost €", "Weight g", "Active", "Edit", "Del"]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -434,17 +456,24 @@ class LayerPadTab(QWidget):
     def _add_row(self, p: LayerPad):
         row = self._table.rowCount()
         self._table.insertRow(row)
+        length_str = f"{p.length:.0f}" if p.length is not None else "?"
+        width_str  = f"{p.width:.0f}"  if p.width  is not None else "?"
         for col, val in enumerate([
             p.item_code, p.description or "—", p.revision, f"{p.thickness:.0f}mm",
+            length_str, width_str,
             f"{p.material_cost:.2f}", f"{p.material_weight:.0f}",
             "✓" if p.active else "✗"
         ]):
-            self._table.setItem(row, col, _item(val))
+            item = _item(val)
+            if val in ("?",):
+                item.setToolTip("Unknown — this pad will never be auto-selected "
+                                 "by the optimizer until its size is set.")
+            self._table.setItem(row, col, item)
 
         key = (p.item_code, p.revision)
-        self._table.setCellWidget(row, 7,
+        self._table.setCellWidget(row, 9,
             _make_btn("Edit", "#2980b9", lambda _, k=key: self._edit(k)))
-        self._table.setCellWidget(row, 8,
+        self._table.setCellWidget(row, 10,
             _make_btn("Del",  "#c0392b", lambda _, k=key: self._delete(k)))
 
     def _add(self):
@@ -474,8 +503,10 @@ class LayerPadTab(QWidget):
         p = session.get(LayerPad, key)
         if p:
             p.active = False
-            session.commit()
-        session.close()
+            if not safe_commit(session, self):
+                return
+        else:
+            session.close()
         self.refresh()
 
 
@@ -494,6 +525,15 @@ class PadEditDialog(QDialog):
         self._rev   = QLineEdit(p.revision  if p else "REV-A")
         self._thick = QDoubleSpinBox(); self._thick.setRange(0,99); self._thick.setDecimals(1)
         self._thick.setValue(p.thickness if p else 3)
+        # Length/Width: left editable even when editing an existing pad
+        # (unlike thickness) — many existing rows only got these values
+        # via a best-effort text-description backfill (see database/db.py)
+        # and need to be correctable without going through a whole new
+        # revision.
+        self._length = QDoubleSpinBox(); self._length.setRange(0,9999); self._length.setDecimals(1)
+        self._length.setValue(p.length if (p and p.length is not None) else 0)
+        self._width  = QDoubleSpinBox(); self._width.setRange(0,9999); self._width.setDecimals(1)
+        self._width.setValue(p.width if (p and p.width is not None) else 0)
         self._cost  = QDoubleSpinBox(); self._cost.setRange(0,9999); self._cost.setDecimals(2)
         self._cost.setValue(p.material_cost if p else 0)
         self._wt    = QDoubleSpinBox(); self._wt.setRange(0,9999); self._wt.setDecimals(0)
@@ -508,10 +548,18 @@ class PadEditDialog(QDialog):
 
         for label, widget in [
             ("Item Code:", self._code), ("Revision:", self._rev),
-            ("Thickness mm:", self._thick), ("Cost €:", self._cost),
+            ("Thickness mm:", self._thick),
+            ("Length mm:", self._length), ("Width mm:", self._width),
+            ("Cost €:", self._cost),
             ("Weight g:", self._wt), ("Active:", self._active), ("Desc:", self._desc)
         ]:
             form.addRow(label, widget)
+
+        hint = QLabel("Length/Width of 0 means \"unknown\" — the optimizer will "
+                       "never auto-select this pad until both are set.")
+        hint.setStyleSheet("color: #888; font-size: 11px;")
+        hint.setWordWrap(True)
+        form.addRow(hint)
 
         btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         btns.accepted.connect(self._save)
@@ -521,19 +569,29 @@ class PadEditDialog(QDialog):
     def _save(self):
         session = get_session()
         p = self._pad
-        if p is None:
-            p = LayerPad(item_code=self._code.text().strip(),
-                         revision=self._rev.text().strip(),
+        is_new = p is None
+        if is_new:
+            code = self._code.text().strip()
+            rev  = self._rev.text().strip()
+            if session.get(LayerPad, (code, rev)) is not None:
+                session.close()
+                QMessageBox.warning(self, "Save failed",
+                    f"Layer pad {code} Rev {rev} already exists.")
+                return
+            p = LayerPad(item_code=code, revision=rev,
                          thickness=self._thick.value())
             session.add(p)
         else:
             p = session.get(LayerPad, (p.item_code, p.revision))
-        p.material_cost   = self._cost.value()
-        p.material_weight = self._wt.value()
-        p.active          = self._active.isChecked()
-        p.description     = self._desc.text().strip() or None
-        session.commit()
-        session.close()
+
+        p.length           = self._length.value() or None
+        p.width             = self._width.value() or None
+        p.material_cost     = self._cost.value()
+        p.material_weight   = self._wt.value()
+        p.active            = self._active.isChecked()
+        p.description       = self._desc.text().strip() or None
+        if not safe_commit(session, self):
+            return
         self.accept()
 
 
@@ -602,8 +660,10 @@ class LidTab(QWidget):
         lid = session.get(BoxLid, code)
         if lid:
             lid.active = False
-            session.commit()
-        session.close()
+            if not safe_commit(session, self):
+                return
+        else:
+            session.close()
         self.refresh()
 
 
@@ -639,16 +699,22 @@ class LidEditDialog(QDialog):
     def _save(self):
         session = get_session()
         l = self._lid
-        if l is None:
-            l = BoxLid(item_code=self._code.text().strip())
+        is_new = l is None
+        if is_new:
+            code = self._code.text().strip()
+            if session.get(BoxLid, code) is not None:
+                session.close()
+                QMessageBox.warning(self, "Save failed", f"Lid {code} already exists.")
+                return
+            l = BoxLid(item_code=code)
             session.add(l)
         else:
             l = session.get(BoxLid, l.item_code)
         l.description  = self._desc.text().strip() or None
         l.material_cost = self._cost.value()
         l.active        = self._active.isChecked()
-        session.commit()
-        session.close()
+        if not safe_commit(session, self):
+            return
         self.accept()
 
 

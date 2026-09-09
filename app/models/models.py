@@ -77,6 +77,15 @@ class LayerPad(Base, MaterialFlagsMixin):
     revision: Mapped[str] = mapped_column(String(20), primary_key=True, default="REV-A")
 
     thickness: Mapped[float] = mapped_column(Float)
+
+    # Footprint of the pad itself. Nullable — existing/legacy rows may not
+    # have this populated yet (see database/db.py::_migrate_layer_pad_dims
+    # for the one-time backfill against existing DBs). A pad with either
+    # dimension unset is treated by the optimizer as "unknown fit" and is
+    # excluded from auto-selection (Fix #4) rather than guessed at.
+    length: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    width: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
     material_cost: Mapped[float] = mapped_column(Float, default=0.0)
     material_weight: Mapped[float] = mapped_column(Float, default=0.0)
     description: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)

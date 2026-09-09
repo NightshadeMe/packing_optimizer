@@ -204,13 +204,18 @@ def seed():
     ]
 
     # ── Layer Pads ─────────────────────────────────────────────────────────
+    # length/width added for Fix #4 (footprint-aware pad selection) — sized
+    # to fit under BOX-A/BOX-C (PAD-3MM) and BOX-B (PAD-5MM) respectively,
+    # with a few mm of clearance on each side.
     layer_pads = [
         LayerPad(item_code="PAD-3MM", revision=REV, thickness=3,
+                 length=280, width=280,
                  material_cost=0.50, material_weight=50,
-                 description="3mm foam layer pad"),
+                 description="3mm foam layer pad 280x280mm"),
         LayerPad(item_code="PAD-5MM", revision=REV, thickness=5,
+                 length=580, width=380,
                  material_cost=0.75, material_weight=70,
-                 description="5mm foam layer pad"),
+                 description="5mm foam layer pad 580x380mm"),
     ]
 
     session.add_all(boxes + x_dividers + y_dividers + layer_pads)

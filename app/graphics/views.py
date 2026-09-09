@@ -18,6 +18,11 @@ COLOR_BASE   = QColor("#c0392b")
 COLOR_DIM    = QColor("#c0392b")
 COLOR_TITLE  = QColor("#1a252f")
 COLOR_BG     = QColor("#f8f9fa")
+# Layer pad — distinct grey/green so it reads as a separate physical part
+# from the (red) divider base plates it sits between. See geometry.py's
+# pad_rects (Fix #1 vertical-capacity fix: pads now occupy real drawn
+# vertical space instead of being invisible cost-only line items).
+COLOR_PAD    = QColor("#7f8c8d")
 
 CELL_ALPHA = 80
 TICK       = 6
@@ -84,6 +89,9 @@ class PackagingView(QGraphicsView):
             pen_base   = QPen(COLOR_BASE,   1)
             base_brush = QBrush(QColor(COLOR_FILLED.red(), COLOR_FILLED.green(),
                                        COLOR_FILLED.blue(), 180))
+            pen_pad    = QPen(COLOR_PAD,    1)
+            pad_brush  = QBrush(QColor(COLOR_PAD.red(), COLOR_PAD.green(),
+                                       COLOR_PAD.blue(), 200))
             cell_brush = QBrush(QColor(
                 cell_color.red(), cell_color.green(), cell_color.blue(), CELL_ALPHA))
 
@@ -101,6 +109,10 @@ class PackagingView(QGraphicsView):
 
             for br in geo.base_rects:
                 self._scene.addRect(br.x, br.y, br.w, br.h, pen_base, base_brush)
+
+            for pr in geo.pad_rects:
+                item = self._scene.addRect(pr.x, pr.y, pr.w, pr.h, pen_pad, pad_brush)
+                item.setToolTip(f"Layer pad — {pr.h:.1f} mm")
 
             for cell in geo.cells:
                 item = self._scene.addRect(

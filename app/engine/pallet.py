@@ -28,6 +28,14 @@ EURO_PALLET_LENGTH = 1200.0   # mm — long side
 EURO_PALLET_WIDTH  = 800.0    # mm — short side
 EURO_PALLET_DECK_HEIGHT = 144.0  # mm — standard EUR-pallet total height
 
+# Fixed lid height, applied ONLY when computing how boxes stack on a
+# pallet — a box with a lid physically sits taller once the lid is on, so
+# it takes up more vertical stacking room and fewer layers may fit under
+# pallet_max_height. This has no bearing on the box's own internal
+# packing calculations (product/divider/pad fit) in optimizer.py — those
+# still use box.height exactly as recorded.
+LID_HEIGHT_MM = 5.0
+
 
 @dataclass
 class PalletStack:
@@ -41,7 +49,10 @@ class PalletStack:
     rotated: bool                 # True if box footprint was swapped (L<->W)
     box_x_dim: float              # box footprint dimension along pallet length (1200 side)
     box_y_dim: float              # box footprint dimension along pallet width  (800 side)
-    box_height: float             # always box.height — never rotated
+    box_height: float             # box.height, PLUS LID_HEIGHT_MM if box.lid_code is set
+                                   # (never rotated) — this is the per-layer stacking pitch
+                                   # used for `layers`/`stack_height` below, not box.height itself.
+    lid_height_included: float    # 0.0 or LID_HEIGHT_MM — how much of box_height above is lid
 
     count_x: int                  # boxes across the 1200mm side
     count_y: int                  # boxes across the 800mm side
@@ -67,7 +78,10 @@ def compute_pallet_stack(box: Box, pallet_max_height: float) -> Optional[PalletS
     if usable_height <= 0 or box.height <= 0:
         return None
 
-    layers = int(usable_height // box.height)
+    lid_height_included = LID_HEIGHT_MM if box.lid_code is not None else 0.0
+    effective_box_height = box.height + lid_height_included
+
+    layers = int(usable_height // effective_box_height)
     if layers <= 0:
         return None
 
@@ -93,7 +107,7 @@ def compute_pallet_stack(box: Box, pallet_max_height: float) -> Optional[PalletS
         return None
 
     total_boxes = count_x * count_y * layers
-    stack_height = EURO_PALLET_DECK_HEIGHT + layers * box.height
+    stack_height = EURO_PALLET_DECK_HEIGHT + layers * effective_box_height
 
     return PalletStack(
         box=box,
@@ -105,7 +119,8 @@ def compute_pallet_stack(box: Box, pallet_max_height: float) -> Optional[PalletS
         rotated=rotated,
         box_x_dim=box_x_dim,
         box_y_dim=box_y_dim,
-        box_height=box.height,
+        box_height=effective_box_height,
+        lid_height_included=lid_height_included,
         count_x=count_x,
         count_y=count_y,
         layers=layers,

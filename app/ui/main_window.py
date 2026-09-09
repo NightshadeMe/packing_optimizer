@@ -146,16 +146,15 @@ class MainWindow(QMainWindow):
         self._left.addWidget(grp)
 
     def _build_filters_group(self):
+        # Note: a "Customer" exclusivity filter previously lived here but
+        # was never wired up (the combo was never populated with real
+        # customers and _run_optimizer never read it) — removed rather than
+        # shipping non-functional UI. exclusive_customer remains a real
+        # column on Box/Divider/LayerPad for future use if this is revisited.
         grp = QGroupBox("Business Filters")
         layout = QVBoxLayout(grp)
         self._esd_check = QCheckBox("Requires ESD Packaging")
         layout.addWidget(self._esd_check)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Customer:"))
-        self._customer_combo = QComboBox()
-        self._customer_combo.addItem("All", None)
-        row.addWidget(self._customer_combo)
-        layout.addLayout(row)
         self._left.addWidget(grp)
 
     def _build_dimensions_group(self):
@@ -304,9 +303,13 @@ class MainWindow(QMainWindow):
         x_dividers = dq.filter_by(axis="X").all()
         y_dividers = dq.filter_by(axis="Y").all()
 
-        # Layer pads are selected automatically by the optimizer.
-        # Load all active pads; the optimizer picks the first compatible one.
-        layer_pads = session.query(LayerPad).filter_by(active=True).all()
+        # Layer pads are selected automatically by the optimizer based on
+        # footprint fit (Fix #4) — load all active (and, if ESD required,
+        # ESD-rated) pads and let it choose.
+        pq = session.query(LayerPad).filter_by(active=True)
+        if esd_only:
+            pq = pq.filter_by(is_esd=True)
+        layer_pads = pq.all()
 
         saved_sets = session.query(PackagingSet).filter_by(active=True).all()
         rules = session.query(PackagingRule).filter_by(active=True).all()

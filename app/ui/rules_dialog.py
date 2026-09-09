@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 
-from app.database.db import get_session
+from app.database.db import get_session, safe_commit
 from app.models.models import PackagingRule
 
 RULE_LABELS = {
@@ -103,8 +103,8 @@ class RulesDialog(QDialog):
         session = get_session()
         rule = PackagingRule(rule_type=rule_type, threshold=threshold, active=True)
         session.add(rule)
-        session.commit()
-        session.close()
+        if not safe_commit(session, self):
+            return
         self._load_rules()
 
     def _toggle_rule(self, rule_id: int):
@@ -112,8 +112,10 @@ class RulesDialog(QDialog):
         rule = session.get(PackagingRule, rule_id)
         if rule:
             rule.active = not rule.active
-            session.commit()
-        session.close()
+            if not safe_commit(session, self):
+                return
+        else:
+            session.close()
         self._load_rules()
 
     def _delete_rule(self, rule_id: int):
@@ -125,6 +127,8 @@ class RulesDialog(QDialog):
             rule = session.get(PackagingRule, rule_id)
             if rule:
                 session.delete(rule)
-                session.commit()
-            session.close()
+                if not safe_commit(session, self):
+                    return
+            else:
+                session.close()
             self._load_rules()

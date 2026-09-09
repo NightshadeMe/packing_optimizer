@@ -34,6 +34,10 @@ class ViewGeometry:
     base_rects:    list[Rect]
     title:         tuple[float, float, str]
     dim_lines:     list[DimLine] = field(default_factory=list)
+    # Layer pads, drawn as thin distinct-colored bands between (and,
+    # without a lid, below/above) divider layers — see compute_front_view /
+    # compute_side_view. Empty list if the solution has no pad.
+    pad_rects:     list[Rect] = field(default_factory=list)
     # Optional override for the cell fill/border color (hex string, e.g.
     # "#c0782e"). None means use the view's default (product-cell blue).
     # Used by pallet views to render boxes in a distinct cardboard tone.
@@ -162,25 +166,43 @@ def compute_front_view(sol: Solution) -> ViewGeometry:
     div_x   = sol.div_x
     p_l, _, p_h = sol.orientation
     mx      = sol.x_multiplier
-    layer_h = div_x.total_height
+    # Fix #3: use the shared stacking pitch (max of div_x/div_y total_height),
+    # not div_x's own height in isolation — this is what optimizer.py
+    # actually used to compute sol.layers, and it's what the Side View uses
+    # too, so both views' layer boundaries line up with each other and with
+    # the real layer count. div_x's own base_height/slot_depth (below) still
+    # drive where ITS OWN slot teeth are drawn within that shared band — if
+    # div_x is the shorter of the pair, its band will visibly not reach the
+    # top of the layer, which is an accurate reflection of the mismatch
+    # (see validator.py / the Fix #3 write-up for why mismatches aren't
+    # rejected outright).
+    layer_h = sol.layer_pitch
     H       = sol.box.height
     xd      = sol.x_box_dim
+
+    pad_thickness = sol.layer_pad.thickness if sol.layer_pad else 0.0
+    has_lid       = sol.has_lid
 
     cells        = []
     ghost_lines  = []
     filled_lines = []
     base_rects   = []
+    pad_rects    = []
     dim_lines    = []
 
+    # No bottom pad when the box has a lid (user-specified rule) — the box
+    # floor does that job. Otherwise a pad sits under the very first layer
+    # too.
+    z = 0.0 if has_lid else pad_thickness
+    if not has_lid and pad_thickness > 0:
+        pad_rects.append(Rect(0, H - pad_thickness, xd, pad_thickness))
+
     for layer in range(sol.layers):
-        base_z     = layer * layer_h
+        base_z     = z
         f_band_bot = H - base_z
         f_band_top = H - (base_z + layer_h)
         f_prod_top = H - (base_z + p_h)
 
-        # Only draw the top edge of each band (f_band_bot of layer N
-        # equals f_band_top of layer N-1, so it's already drawn).
-        # Layer 0's f_band_bot == H == box bottom edge (box outline draws it).
         filled_lines.append((0, f_band_top, xd, f_band_top))
 
         g, f, br, xs = _build_band(
@@ -200,6 +222,13 @@ def compute_front_view(sol: Solution) -> ViewGeometry:
                 f"{layer_h:.0f} mm",
                 lx + 6, (f_band_top + f_band_bot) / 2 - 7))
 
+        z += layer_h
+        # A pad always sits above every layer (between it and the next
+        # layer, or under the lid if this was the last one).
+        if pad_thickness > 0:
+            pad_rects.append(Rect(0, H - (z + pad_thickness), xd, pad_thickness))
+        z += pad_thickness
+
     dim_lines += [
         _dim_h(0, xd, -MARGIN * 0.7, f"X  {xd:.0f} mm"),
         _dim_v(0, H,  -MARGIN * 0.7, f"Z  {H:.0f} mm"),
@@ -207,7 +236,8 @@ def compute_front_view(sol: Solution) -> ViewGeometry:
     title = (xd / 2, H + MARGIN * 0.6,
              f"Front View (XZ)  —  {sol.layers} layer(s)")
     return ViewGeometry(Rect(0, 0, xd, H),
-                        cells, ghost_lines, filled_lines, base_rects, title, dim_lines)
+                        cells, ghost_lines, filled_lines, base_rects, title, dim_lines,
+                        pad_rects=pad_rects)
 
 
 # ── Side View (YZ) ────────────────────────────────────────────────────────────
@@ -216,18 +246,32 @@ def compute_side_view(sol: Solution) -> ViewGeometry:
     div_y   = sol.div_y
     _, p_w, p_h = sol.orientation
     my      = sol.y_multiplier
-    layer_h = sol.div_x.total_height   # layer height always from div_x
+    # Fix #3 (was the confirmed bug: this used to hard-code
+    # sol.div_x.total_height here, so whenever div_x/div_y heights
+    # differed — as some real divider pairs do — this view silently drew
+    # the WRONG divider's height. Now uses the same shared stacking pitch
+    # as the Front View so both stay consistent with each other and with
+    # optimizer.py's actual layer count.
+    layer_h = sol.layer_pitch
     H       = sol.box.height
     yd      = sol.y_box_dim
+
+    pad_thickness = sol.layer_pad.thickness if sol.layer_pad else 0.0
+    has_lid       = sol.has_lid
 
     cells        = []
     ghost_lines  = []
     filled_lines = []
     base_rects   = []
+    pad_rects    = []
     dim_lines    = []
 
+    z = 0.0 if has_lid else pad_thickness
+    if not has_lid and pad_thickness > 0:
+        pad_rects.append(Rect(0, H - pad_thickness, yd, pad_thickness))
+
     for layer in range(sol.layers):
-        base_z     = layer * layer_h
+        base_z     = z
         f_band_bot = H - base_z
         f_band_top = H - (base_z + layer_h)
         f_prod_top = H - (base_z + p_h)
@@ -251,8 +295,13 @@ def compute_side_view(sol: Solution) -> ViewGeometry:
             lx = yd + MARGIN * 0.5
             dim_lines.append(DimLine(
                 lx, f_band_top, lx, f_band_bot, "h",
-                f"{div_y.total_height:.0f} mm",
+                f"{layer_h:.0f} mm",
                 lx + 6, (f_band_top + f_band_bot) / 2 - 7))
+
+        z += layer_h
+        if pad_thickness > 0:
+            pad_rects.append(Rect(0, H - (z + pad_thickness), yd, pad_thickness))
+        z += pad_thickness
 
     dim_lines += [
         _dim_h(0, yd, -MARGIN * 0.7, f"Y  {yd:.0f} mm"),
@@ -261,7 +310,8 @@ def compute_side_view(sol: Solution) -> ViewGeometry:
     title = (yd / 2, H + MARGIN * 0.6,
              f"Side View (YZ)  —  {sol.y_count} col(s)")
     return ViewGeometry(Rect(0, 0, yd, H),
-                        cells, ghost_lines, filled_lines, base_rects, title, dim_lines)
+                        cells, ghost_lines, filled_lines, base_rects, title, dim_lines,
+                        pad_rects=pad_rects)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

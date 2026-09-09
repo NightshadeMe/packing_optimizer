@@ -95,7 +95,7 @@ class SolutionCard(QFrame):
 
         pad_text = (
             f"{sol.layer_pad.item_code} ({sol.layer_pad.thickness:.0f} mm) "
-            f"× {sol.layers + 1}"
+            f"× {sol.pad_count}"
             if sol.layer_pad else "None"
         )
         layout.addWidget(self._lbl(
