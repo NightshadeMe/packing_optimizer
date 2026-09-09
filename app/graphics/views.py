@@ -95,8 +95,8 @@ class PackagingView(QGraphicsView):
             cell_brush = QBrush(QColor(
                 cell_color.red(), cell_color.green(), cell_color.blue(), CELL_ALPHA))
 
-            font_title = QFont("Segoe UI", 8, QFont.Bold)
-            font_dim   = QFont("Segoe UI", 7)
+            font_title = QFont("Segoe UI", 24, QFont.Bold)
+            font_dim   = QFont("Segoe UI", 21)
 
             r = geo.box_rect
             self._scene.addRect(r.x, r.y, r.w, r.h, pen_box, QBrush(Qt.NoBrush))
@@ -125,7 +125,7 @@ class PackagingView(QGraphicsView):
 
             tx, ty, text = geo.title
             t = self._scene.addText(text, font_title)
-            t.setPos(tx - len(text) * 3.5, ty)
+            t.setPos(tx - len(text) * 10.5, ty)
             t.setDefaultTextColor(COLOR_TITLE)
 
             scene_rect = self._scene.sceneRect()
@@ -163,9 +163,9 @@ class PackagingView(QGraphicsView):
         t = s.addText(dl.text, font)
         t.setDefaultTextColor(pen.color())
         if dl.text_x > max(dl.x1, dl.x2):
-            t.setPos(dl.text_x, dl.text_y - 7)
+            t.setPos(dl.text_x, dl.text_y - 21)
         else:
-            t.setPos(dl.text_x - len(dl.text) * 3.0, dl.text_y - 7)
+            t.setPos(dl.text_x - len(dl.text) * 9.0, dl.text_y - 21)
 
     def reset_zoom(self):
         """Request fit-to-view on the next draw (called before a new optimizer run)."""

@@ -17,14 +17,6 @@ from app.models.models import Box, Divider, LayerPad, PackagingSet, PackagingRul
 from app.engine.validator import dividers_interlock
 from app.engine.constraints import apply_rules
 
-# Physical clearance enforced on every product-to-cell fit check, and on the
-# divider-length-vs-computed-span check. Previously declared but never
-# actually used anywhere (Fix #9) — now genuinely applied. Kept small (1mm)
-# since it's meant to guarantee "not a dead-exact fit", not act as a design
-# margin — a bigger required gap belongs in the product/divider dimensions
-# themselves, not baked into the engine.
-FIT_BUFFER = 1.0   # mm
-
 SNUG_TOLERANCE = 40.0  # mm — max allowed gap between div top and box layer ceiling
 
 
@@ -97,18 +89,19 @@ class Solution:
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def find_multiplier(step: float, product_dim: float, buffer: float = FIT_BUFFER) -> int:
+def find_multiplier(step: float, product_dim: float) -> int:
     """
     Return the minimum number of slot-pitches needed to span product_dim
-    with at least `buffer` mm of clearance to spare. Uses
-    ceil((product_dim + buffer) / step): a product that exactly fills N
-    slots with zero buffer is bumped to N+1 slots so there is always some
-    physical clearance to actually insert/remove the product (Fix #9 —
-    FIT_BUFFER is now genuinely enforced, not just declared).
+    exactly (ceil(product_dim / step)) — a product that exactly fills N
+    slots is accepted at N, with zero required clearance. (An earlier pass
+    added a small mandatory buffer here to guarantee clearance, but it was
+    removed — dropped per request, since it meaningfully changed real
+    saved-set results whenever a product dimension exactly matched a
+    step interval, e.g. 42 -> 18 achievable units for one real config.)
     """
     if step <= 0:
         return 1
-    return max(1, math.ceil((product_dim + buffer) / step))
+    return max(1, math.ceil(product_dim / step))
 
 
 def calc_slots(box_dim: float, end_step: float, step: float, slot_width: float) -> int:
@@ -122,7 +115,7 @@ def calc_slots(box_dim: float, end_step: float, step: float, slot_width: float) 
 def calc_count_and_offset(
     box_dim: float, end_step: float, step: float,
     slot_width: float, multiplier: int, divider_length: float,
-    buffer: float = FIT_BUFFER,
+    buffer: float = 0.0,
 ) -> tuple[int, float, int]:
     """
     Fix #2 (Critical): previously the divider's own manufactured `length`
@@ -134,7 +127,9 @@ def calc_count_and_offset(
 
     Now: after computing how many groups (`count`) fit, we compute the real
     physical span those groups require and reject the combination if the
-    divider isn't actually long enough (minus a small buffer) to carry it.
+    divider isn't actually long enough to carry it. `buffer` defaults to 0
+    (exact fit required); pass a small positive value only if you want some
+    manufacturing/measurement tolerance on top of an exact match.
     """
     total_slots = calc_slots(box_dim, end_step, step, slot_width)
     group_pitch = multiplier * (step + slot_width)
@@ -356,7 +351,7 @@ def _build_candidates(
                     if layer_pitch <= 0:
                         continue
 
-                    if p_h > cell_ceiling - FIT_BUFFER:
+                    if p_h > cell_ceiling:
                         continue
 
                     for pad in pad_options:
