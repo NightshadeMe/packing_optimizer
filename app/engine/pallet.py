@@ -49,7 +49,7 @@ class PalletStack:
     rotated: bool                 # True if box footprint was swapped (L<->W)
     box_x_dim: float              # box footprint dimension along pallet length (1200 side)
     box_y_dim: float              # box footprint dimension along pallet width  (800 side)
-    box_height: float             # box.height, PLUS LID_HEIGHT_MM if box.lid_code is set
+    box_height: float             # box.height, PLUS LID_HEIGHT_MM if box.active_lid is set
                                    # (never rotated) — this is the per-layer stacking pitch
                                    # used for `layers`/`stack_height` below, not box.height itself.
     lid_height_included: float    # 0.0 or LID_HEIGHT_MM — how much of box_height above is lid
@@ -78,7 +78,7 @@ def compute_pallet_stack(box: Box, pallet_max_height: float) -> Optional[PalletS
     if usable_height <= 0 or box.height <= 0:
         return None
 
-    lid_height_included = LID_HEIGHT_MM if box.lid_code is not None else 0.0
+    lid_height_included = LID_HEIGHT_MM if box.active_lid is not None else 0.0
     effective_box_height = box.height + lid_height_included
 
     layers = int(usable_height // effective_box_height)

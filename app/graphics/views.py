@@ -1,3 +1,5 @@
+from typing import Optional
+
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView
 from PySide6.QtGui import QPen, QBrush, QColor, QFont, QWheelEvent, QPainter, QTransform
 from PySide6.QtCore import Qt, QRectF
@@ -28,10 +30,40 @@ CELL_ALPHA = 80
 TICK       = 6
 
 
+class Palette:
+    """Colours + font of a drawing. DEFAULT_PALETTE reproduces the on-screen
+    look exactly; the PDF export passes a branded one."""
+
+    def __init__(self, box=COLOR_BOX, cell=COLOR_CELL, ghost=COLOR_GHOST,
+                 filled=COLOR_FILLED,      # divider walls and base plates
+                 base=COLOR_BASE,          # outline of base plates
+                 dim=COLOR_DIM, title=COLOR_TITLE, pad=COLOR_PAD,
+                 pallet_cell: Optional[QColor] = None,   # replaces geometry's pallet-box colour
+                 font_families: tuple = ("Segoe UI",)):
+        self.box, self.cell, self.ghost = box, cell, ghost
+        self.filled, self.base, self.dim = filled, base, dim
+        self.title, self.pad = title, pad
+        self.pallet_cell = pallet_cell
+        self.font_families = font_families
+
+
+DEFAULT_PALETTE = Palette()
+
+
+def _font(pal: Palette, size: int, weight=QFont.Normal) -> QFont:
+    f = QFont()
+    f.setFamilies(list(pal.font_families))   # first installed family wins
+    f.setPointSize(size)
+    f.setWeight(weight)
+    return f
+
+
 class PackagingView(QGraphicsView):
-    def __init__(self, title: str, parent=None):
+    def __init__(self, title: str, parent=None, palette: Palette = DEFAULT_PALETTE):
         super().__init__(parent)
         self.title = title
+        self.palette = palette
+        self._box_rect: QRectF | None = None
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self.setRenderHint(QPainter.Antialiasing)
@@ -79,26 +111,31 @@ class PackagingView(QGraphicsView):
         try:
             self._scene.clear()
 
-            cell_color = QColor(geo.cell_color) if geo.cell_color else COLOR_CELL
+            pal = self.palette
+            if geo.cell_color:
+                cell_color = pal.pallet_cell or QColor(geo.cell_color)
+            else:
+                cell_color = pal.cell
 
-            pen_box    = QPen(COLOR_BOX,    2)
-            pen_ghost  = QPen(COLOR_GHOST,  0.8, Qt.DashLine)
-            pen_filled = QPen(COLOR_FILLED, 2.0, Qt.SolidLine)
+            pen_box    = QPen(pal.box,    2)
+            pen_ghost  = QPen(pal.ghost,  0.8, Qt.DashLine)
+            pen_filled = QPen(pal.filled, 2.0, Qt.SolidLine)
             pen_cell   = QPen(cell_color,   1)
-            pen_dim    = QPen(COLOR_DIM,    1)
-            pen_base   = QPen(COLOR_BASE,   1)
-            base_brush = QBrush(QColor(COLOR_FILLED.red(), COLOR_FILLED.green(),
-                                       COLOR_FILLED.blue(), 180))
-            pen_pad    = QPen(COLOR_PAD,    1)
-            pad_brush  = QBrush(QColor(COLOR_PAD.red(), COLOR_PAD.green(),
-                                       COLOR_PAD.blue(), 200))
+            pen_dim    = QPen(pal.dim,    1)
+            pen_base   = QPen(pal.base,   1)
+            base_brush = QBrush(QColor(pal.filled.red(), pal.filled.green(),
+                                       pal.filled.blue(), 180))
+            pen_pad    = QPen(pal.pad,    1)
+            pad_brush  = QBrush(QColor(pal.pad.red(), pal.pad.green(),
+                                       pal.pad.blue(), 200))
             cell_brush = QBrush(QColor(
                 cell_color.red(), cell_color.green(), cell_color.blue(), CELL_ALPHA))
 
-            font_title = QFont("Segoe UI", 24, QFont.Bold)
-            font_dim   = QFont("Segoe UI", 21)
+            font_title = _font(pal, 24, QFont.Bold)
+            font_dim   = _font(pal, 21)
 
             r = geo.box_rect
+            self._box_rect = QRectF(r.x, r.y, r.w, r.h)
             self._scene.addRect(r.x, r.y, r.w, r.h, pen_box, QBrush(Qt.NoBrush))
 
             for x1, y1, x2, y2 in geo.ghost_lines:
@@ -125,8 +162,8 @@ class PackagingView(QGraphicsView):
 
             tx, ty, text = geo.title
             t = self._scene.addText(text, font_title)
-            t.setPos(tx - len(text) * 10.5, ty)
-            t.setDefaultTextColor(COLOR_TITLE)
+            t.setPos(tx - t.boundingRect().width() / 2, ty)   # centred on the real width
+            t.setDefaultTextColor(pal.title)
 
             scene_rect = self._scene.sceneRect()
             if geo.fit_rect is not None:
@@ -165,7 +202,34 @@ class PackagingView(QGraphicsView):
         if dl.text_x > max(dl.x1, dl.x2):
             t.setPos(dl.text_x, dl.text_y - 21)
         else:
-            t.setPos(dl.text_x - len(dl.text) * 9.0, dl.text_y - 21)
+            # right-align against the dimension line using the real text width
+            # (an estimated per-character width only worked for one font)
+            t.setPos(dl.text_x - t.boundingRect().width(), dl.text_y - 21)
+
+    def centred_source(self) -> QRectF:
+        """The drawing's content rect widened so that the BOX is exactly in its
+        horizontal middle. Dimension labels sit on one side of the box, so the
+        raw content rect is lopsided; rendering that would shift each drawing
+        sideways by a different amount."""
+        cr = self._content_rect
+        if cr is None:
+            return QRectF()
+        if self._box_rect is None:
+            return QRectF(cr)
+        cx = self._box_rect.center().x()
+        half = max(cx - cr.left(), cr.right() - cx)
+        return QRectF(cx - half, cr.top(), 2 * half, cr.height())
+
+    def render_to(self, painter, target: QRectF, source: QRectF | None = None):
+        """Paint the drawing onto any QPainter — used by the PDF export so it
+        reuses exactly the scene the on-screen view shows, regardless of
+        zoom/pan state. `source` defaults to the whole content rect; with an
+        explicit source the caller controls the exact scale."""
+        if self._content_rect is None:
+            return
+        self._scene.render(painter, target,
+                           source if source is not None else self._content_rect,
+                           Qt.KeepAspectRatio)
 
     def reset_zoom(self):
         """Request fit-to-view on the next draw (called before a new optimizer run)."""

@@ -3,8 +3,17 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker, Session
 from app.models.models import Base
 import os
+import sys
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "packaging.db")
+# Dev: packaging.db sits next to the app/ package folder.
+# Frozen (PyInstaller etc.): __file__ points into a temp extraction dir that is
+# wiped on exit, which would silently lose every edit — keep the DB next to
+# the executable instead.
+if getattr(sys, "frozen", False):
+    _DB_DIR = os.path.dirname(sys.executable)
+else:
+    _DB_DIR = os.path.join(os.path.dirname(__file__), "..", "..")
+DB_PATH = os.path.join(_DB_DIR, "packaging.db")
 DB_URL = f"sqlite:///{os.path.abspath(DB_PATH)}"
 
 engine = create_engine(DB_URL, echo=False)

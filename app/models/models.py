@@ -44,6 +44,22 @@ class Box(Base, MaterialFlagsMixin):
         ForeignKey("box_lids.item_code"), nullable=True)
     lid: Mapped[Optional["BoxLid"]] = relationship("BoxLid", foreign_keys=[lid_code])
 
+    @property
+    def active_lid(self) -> Optional["BoxLid"]:
+        """
+        box.lid, but only if that lid hasn't since been deactivated.
+        Second-pass fix: previously every lid-aware calculation
+        (optimizer.py's has_lid/pad-count/cost, pallet.py's stacking
+        height) checked `lid_code is not None` directly, so deactivating a
+        lid in Materials never actually stopped it from being treated as
+        present on any box still pointing at it. Centralizing the "is it
+        still really there" check here means every call site gets the fix
+        automatically instead of needing the same guard repeated everywhere.
+        """
+        if self.lid is not None and self.lid.active:
+            return self.lid
+        return None
+
 
 # ── Divider ───────────────────────────────────────────────────────────────────
 
@@ -79,49 +95,16 @@ class LayerPad(Base, MaterialFlagsMixin):
     thickness: Mapped[float] = mapped_column(Float)
 
     # Footprint of the pad itself. Nullable — existing/legacy rows may not
-    # have this populated yet (see database/db.py::_migrate_layer_pad_dims
+    # have this populated yet (see database/db.py::_backfill_layer_pad_dims
     # for the one-time backfill against existing DBs). A pad with either
     # dimension unset is treated by the optimizer as "unknown fit" and is
-    # excluded from auto-selection (Fix #4) rather than guessed at.
+    # never selected rather than guessed at.
     length: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     width: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
     material_cost: Mapped[float] = mapped_column(Float, default=0.0)
     material_weight: Mapped[float] = mapped_column(Float, default=0.0)
     description: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
-
-
-# ── Packaging Set ─────────────────────────────────────────────────────────────
-
-class PackagingSet(Base):
-    __tablename__ = "packaging_sets"
-
-    set_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(200))
-    description: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
-    active: Mapped[bool] = mapped_column(Boolean, default=True)
-
-    # Snapshot: store both item_code and revision at save time
-    box_code: Mapped[str] = mapped_column(String(50))
-    box_revision: Mapped[str] = mapped_column(String(20), default="REV-A")
-    divider_x_code: Mapped[str] = mapped_column(String(50))
-    divider_x_revision: Mapped[str] = mapped_column(String(20), default="REV-A")
-    divider_y_code: Mapped[str] = mapped_column(String(50))
-    divider_y_revision: Mapped[str] = mapped_column(String(20), default="REV-A")
-    layer_pad_code: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
-    layer_pad_revision: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
-
-    # Optimizer results
-    orientation: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
-    x_multiplier: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    y_multiplier: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    total_units: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    vertical_layers: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-
-    # Expected quantities (editable)
-    expected_x_dividers: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    expected_y_dividers: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    expected_pads: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
 
 # ── Packaging Rule ────────────────────────────────────────────────────────────

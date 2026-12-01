@@ -16,6 +16,18 @@ RULE_LABELS = {
 }
 
 
+def _minmax_conflict(rules) -> str | None:
+    """Message if the active min_pcs/max_pcs rules in `rules` can never both
+    be satisfied (highest min > lowest max), else None."""
+    mins = [r.threshold for r in rules if r.active and r.rule_type == "min_pcs"]
+    maxs = [r.threshold for r in rules if r.active and r.rule_type == "max_pcs"]
+    if mins and maxs and max(mins) > min(maxs):
+        return (f"Min units ({max(mins):g}) would be greater than max units "
+                f"({min(maxs):g}) — no solution could ever pass. "
+                "Deactivate or delete the conflicting rule first.")
+    return None
+
+
 class RulesDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -85,8 +97,8 @@ class RulesDialog(QDialog):
         # Active toggle
         active_btn = QPushButton("✓ Active" if rule.active else "✗ Inactive")
         active_btn.setStyleSheet(
-            "background:#27ae60;color:white;" if rule.active
-            else "background:#e74c3c;color:white;")
+            "background:#007858;color:white;" if rule.active
+            else "background:#8a9a9c;color:white;")
         active_btn.clicked.connect(lambda _, rid=rule.rule_id: self._toggle_rule(rid))
         self._table.setCellWidget(row, 2, active_btn)
 
@@ -100,9 +112,24 @@ class RulesDialog(QDialog):
         rule_type = self._type_combo.currentData()
         threshold = self._threshold_spin.value()
 
+        # A zero threshold is never meaningful: max_* = 0 rejects every
+        # solution, min_pcs = 0 does nothing.
+        if threshold <= 0:
+            QMessageBox.warning(self, "Invalid rule",
+                                "Threshold must be greater than 0.")
+            return
+
+        # Reject a min/max pair that no solution could ever satisfy.
         session = get_session()
-        rule = PackagingRule(rule_type=rule_type, threshold=threshold, active=True)
-        session.add(rule)
+        new_rule = PackagingRule(rule_type=rule_type, threshold=threshold, active=True)
+        problem = _minmax_conflict(
+            session.query(PackagingRule).filter_by(active=True).all() + [new_rule])
+        if problem:
+            session.close()
+            QMessageBox.warning(self, "Conflicting rules", problem)
+            return
+
+        session.add(new_rule)
         if not safe_commit(session, self):
             return
         self._load_rules()
@@ -111,6 +138,15 @@ class RulesDialog(QDialog):
         session = get_session()
         rule = session.get(PackagingRule, rule_id)
         if rule:
+            if not rule.active:   # about to be switched ON — check for conflicts
+                others = session.query(PackagingRule).filter_by(active=True).all()
+                rule.active = True
+                problem = _minmax_conflict(others + [rule])
+                rule.active = False
+                if problem:
+                    session.close()
+                    QMessageBox.warning(self, "Conflicting rules", problem)
+                    return
             rule.active = not rule.active
             if not safe_commit(session, self):
                 return

@@ -2,20 +2,22 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QGridLayout,
     QGroupBox, QLabel, QCheckBox, QComboBox, QDoubleSpinBox, QSpinBox,
     QPushButton, QScrollArea, QRadioButton, QButtonGroup,
-    QMessageBox, QSplitter
+    QMessageBox, QSplitter, QFileDialog
 )
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 
 from app.database.db import get_session
-from app.models.models import Box, Divider, LayerPad, PackagingSet, PackagingRule
+from app.models.models import Box, Divider, LayerPad, PackagingRule
 from app.engine.optimizer import run_optimizer, run_optimizer_exact_units, Solution
 from app.engine.pallet import compute_pallet_stack, PalletStack
+from app.engine.material_validation import validate_all
 from app.graphics.views import PackagingView, draw_solution, draw_pallet_stack
 from app.ui.results_panel import ResultsPanel
 from app.ui.rules_dialog import RulesDialog
-from app.ui.sets_dialog import ManageSetsDialog, SaveSetDialog
 from app.ui.materials_dialog import MaterialsDialog
+from app.ui.pdf_export import export_solution_pdf
+from app.ui.theme import BrandHeader, DARK_BLUE, GPV_PALETTE
 
 
 class MainWindow(QMainWindow):
@@ -26,6 +28,10 @@ class MainWindow(QMainWindow):
         self._current_solution: Solution | None = None
         self._solutions: list[Solution] = []
         self._current_pallet_stack: PalletStack | None = None
+        # Product inputs of the last optimizer run — the PDF must describe what
+        # the shown solutions were calculated for, not whatever the spin boxes
+        # have been changed to since.
+        self._run_product: tuple[tuple[float, float, float], float | None] | None = None
         self._build_ui()
         self._populate_combos()
         self._on_mode_changed()
@@ -35,14 +41,29 @@ class MainWindow(QMainWindow):
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
-        root = QHBoxLayout(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(BrandHeader("Packaging Optimizer"))
+
+        body = QWidget()
+        outer.addWidget(body, stretch=1)
+        root = QHBoxLayout(body)
         root.setSpacing(10)
         root.setContentsMargins(10, 10, 10, 10)
 
-        # ── Left panel ────────────────────────────────────────────────────
+        # ── Left panel: scrolling settings/results + a FIXED action bar ───
+        # The action bar (Materials / Rules / Export) lives outside the scroll
+        # area on purpose: inside it, Export ended up below the result cards
+        # and was off-screen unless the panel was scrolled all the way down.
+        left_col = QWidget()
+        left_col.setFixedWidth(380)
+        left_col_layout = QVBoxLayout(left_col)
+        left_col_layout.setContentsMargins(0, 0, 0, 0)
+        left_col_layout.setSpacing(8)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(330)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
         left_widget = QWidget()
@@ -57,11 +78,12 @@ class MainWindow(QMainWindow):
         self._build_pallet_group()
         self._build_run_button()
         self._build_results_panel()
-        self._build_action_buttons()
         self._left.addStretch()
 
         scroll.setWidget(left_widget)
-        root.addWidget(scroll)
+        left_col_layout.addWidget(scroll, stretch=1)
+        self._build_action_bar(left_col_layout)
+        root.addWidget(left_col)
 
         # ── Right panel: 2 rows of 3 views ────────────────────────────────
         # Row 1: the packaging solution (box + dividers) — top/front/side
@@ -71,7 +93,7 @@ class MainWindow(QMainWindow):
         views_layout.setContentsMargins(0, 0, 0, 0)
         views_layout.setSpacing(6)
 
-        lbl_style = "font-weight:bold;color:#2c3e50;padding:2px 4px;"
+        lbl_style = f"font-weight:bold;color:{DARK_BLUE.name()};padding:2px 4px;"
 
         def _labeled_row(titles):
             labels = QHBoxLayout()
@@ -88,9 +110,9 @@ class MainWindow(QMainWindow):
 
         row1_views = QHBoxLayout()
         row1_views.setSpacing(8)
-        self._view_top   = PackagingView("Top")
-        self._view_front = PackagingView("Front")
-        self._view_side  = PackagingView("Side")
+        self._view_top   = PackagingView("Top", palette=GPV_PALETTE)
+        self._view_front = PackagingView("Front", palette=GPV_PALETTE)
+        self._view_side  = PackagingView("Side", palette=GPV_PALETTE)
         for v in (self._view_top, self._view_front, self._view_side):
             v.setMinimumHeight(220)
             row1_views.addWidget(v)
@@ -103,9 +125,9 @@ class MainWindow(QMainWindow):
 
         row2_views = QHBoxLayout()
         row2_views.setSpacing(8)
-        self._view_pallet_top   = PackagingView("Pallet Top")
-        self._view_pallet_front = PackagingView("Pallet Front")
-        self._view_pallet_side  = PackagingView("Pallet Side")
+        self._view_pallet_top   = PackagingView("Pallet Top", palette=GPV_PALETTE)
+        self._view_pallet_front = PackagingView("Pallet Front", palette=GPV_PALETTE)
+        self._view_pallet_side  = PackagingView("Pallet Side", palette=GPV_PALETTE)
         for v in (self._view_pallet_top, self._view_pallet_front, self._view_pallet_side):
             v.setMinimumHeight(220)
             row2_views.addWidget(v)
@@ -192,6 +214,21 @@ class MainWindow(QMainWindow):
         self._box_combo = QComboBox()
         layout.addWidget(self._box_combo, 0, 1)
 
+        # Layer-pad policy (see engine/optimizer.py):
+        #   Auto    - no-pad and every covering pad compete on score
+        #   Require - only solutions that use a pad that covers the grid
+        #   No pad  - pads are never used
+        layout.addWidget(QLabel("Layer pad:"), 1, 0)
+        self._pad_mode_combo = QComboBox()
+        self._pad_mode_combo.addItem("Auto (optimizer decides)", "auto")
+        self._pad_mode_combo.addItem("Require pad", "require")
+        self._pad_mode_combo.addItem("No pad", "none")
+        self._pad_mode_combo.setToolTip(
+            "Auto: no-pad and covering pads compete on score (no-pad is "
+            "cheaper, so it usually wins).\nRequire pad: only solutions with "
+            "a pad that covers the divider grid.\nNo pad: pads are never used.")
+        layout.addWidget(self._pad_mode_combo, 1, 1)
+
         self._left.addWidget(grp)
 
     def _build_pallet_group(self):
@@ -214,12 +251,8 @@ class MainWindow(QMainWindow):
 
     def _build_run_button(self):
         self._run_btn = QPushButton("▶  Run Optimizer")
-        self._run_btn.setMinimumHeight(34)
-        self._run_btn.setStyleSheet(
-            "QPushButton{background:#2980b9;color:white;font-weight:bold;"
-            "border-radius:4px;font-size:13px;}"
-            "QPushButton:hover{background:#3498db;}"
-            "QPushButton:pressed{background:#1a5276;}")
+        self._run_btn.setMinimumHeight(36)
+        self._run_btn.setProperty("primary", True)    # styled in ui/theme.py
         self._run_btn.clicked.connect(self._run_optimizer)
         self._left.addWidget(self._run_btn)
 
@@ -228,31 +261,33 @@ class MainWindow(QMainWindow):
         self._results_panel.solution_selected.connect(self._on_solution_selected)
         self._left.addWidget(self._results_panel)
 
-    def _build_action_buttons(self):
-        row1 = QHBoxLayout()
-        self._save_set_btn = QPushButton("💾 Save as Set")
-        self._save_set_btn.setEnabled(False)
-        self._save_set_btn.clicked.connect(self._save_current_as_set)
-        row1.addWidget(self._save_set_btn)
+    def _build_action_bar(self, parent_layout):
+        """Always-visible bar under the scrolling panel."""
+        self._export_btn = QPushButton("📄  Export solution to PDF")
+        self._export_btn.setMinimumHeight(36)
+        self._export_btn.setProperty("accent", "dark")      # styled in ui/theme.py
+        self._export_btn.setToolTip(
+            "Select a solution in the list first. The PDF contains the bill of "
+            "material (parts, quantities, prices) and all six drawings "
+            "(box + pallet, top/front/side).")
+        self._export_btn.setEnabled(False)   # enabled once a solution is selected
+        self._export_btn.clicked.connect(self._export_pdf)
+        parent_layout.addWidget(self._export_btn)
 
-        sets_btn = QPushButton("📦 Sets")
-        sets_btn.clicked.connect(self._open_sets_dialog)
-        row1.addWidget(sets_btn)
-        self._left.addLayout(row1)
-
-        row2 = QHBoxLayout()
-        mat_btn = QPushButton("🗄 Materials")
+        row = QHBoxLayout()
+        mat_btn = QPushButton("🗄  Materials")
         mat_btn.clicked.connect(self._open_materials_dialog)
-        row2.addWidget(mat_btn)
+        row.addWidget(mat_btn)
 
-        rules_btn = QPushButton("⚙ Rules")
+        rules_btn = QPushButton("⚙  Rules")
         rules_btn.clicked.connect(self._open_rules_dialog)
-        row2.addWidget(rules_btn)
-        self._left.addLayout(row2)
+        row.addWidget(rules_btn)
+        parent_layout.addLayout(row)
 
     # ── Populate combos ───────────────────────────────────────────────────────
 
     def _populate_combos(self):
+        previous = self._box_combo.currentData()   # keep selection across refreshes
         session = get_session()
 
         self._box_combo.clear()
@@ -266,6 +301,12 @@ class MainWindow(QMainWindow):
 
         session.close()
 
+        if previous is not None:
+            for i in range(self._box_combo.count()):
+                if tuple(self._box_combo.itemData(i)) == tuple(previous):
+                    self._box_combo.setCurrentIndex(i)
+                    break
+
     def _on_mode_changed(self):
         self._box_combo.setEnabled(self._mode_manual.isChecked())
         self._exact_row.setVisible(self._mode_exact.isChecked())
@@ -273,8 +314,6 @@ class MainWindow(QMainWindow):
     # ── Run optimizer ─────────────────────────────────────────────────────────
 
     def _run_optimizer(self):
-        session = get_session()
-
         prod_l = self._dim_l.value()
         prod_w = self._dim_w.value()
         prod_h = self._dim_h.value()
@@ -282,81 +321,136 @@ class MainWindow(QMainWindow):
         prod_weight_g = prod_weight if prod_weight > 0 else None
 
         esd_only = self._esd_check.isChecked()
+        pad_mode = self._pad_mode_combo.currentData()
+        self._run_product = ((prod_l, prod_w, prod_h), prod_weight_g)
 
-        q = session.query(Box).filter_by(active=True)
-        if esd_only:
-            q = q.filter_by(is_esd=True)
-
+        # Manual mode needs a box. Previously an empty combo meant "no filter",
+        # i.e. it silently ran over ALL boxes.
+        manual_box = None
         if self._mode_manual.isChecked():
-            box_data = self._box_combo.currentData()
-            if box_data:
-                q = q.filter_by(item_code=box_data[0], revision=box_data[1])
+            manual_box = self._box_combo.currentData()
+            if not manual_box:
+                QMessageBox.warning(self, "No Box Selected",
+                                    "Manual mode needs a box — none is available.")
+                return
 
-        # Eager load lid relationship
-        boxes = q.all()
-        for b in boxes:
-            _ = b.lid  # trigger lazy load while session is open
+        # Note: boxes/dividers/pads are NOT pre-filtered by is_esd here even
+        # when esd_only is checked. The requirement is that dividers (and the
+        # pad, if used) are all ESD-rated — the box itself doesn't touch the
+        # product. That's enforced per candidate in the optimizer.
+        session = get_session()
+        try:
+            q = session.query(Box).filter_by(active=True)
+            if manual_box:
+                q = q.filter_by(item_code=manual_box[0], revision=manual_box[1])
+            boxes = q.all()
+            for b in boxes:
+                _ = b.lid  # trigger lazy load while the session is open
 
-        dq = session.query(Divider).filter_by(active=True)
-        if esd_only:
-            dq = dq.filter_by(is_esd=True)
-        x_dividers = dq.filter_by(axis="X").all()
-        y_dividers = dq.filter_by(axis="Y").all()
+            x_dividers = session.query(Divider).filter_by(active=True, axis="X").all()
+            y_dividers = session.query(Divider).filter_by(active=True, axis="Y").all()
+            layer_pads = session.query(LayerPad).filter_by(active=True).all()
+            rules = session.query(PackagingRule).filter_by(active=True).all()
+        finally:
+            session.close()
 
-        # Layer pads are selected automatically by the optimizer based on
-        # footprint fit (Fix #4) — load all active (and, if ESD required,
-        # ESD-rated) pads and let it choose.
-        pq = session.query(LayerPad).filter_by(active=True)
-        if esd_only:
-            pq = pq.filter_by(is_esd=True)
-        layer_pads = pq.all()
+        # Centralized geometry validation: anything already in the DB with
+        # malformed dimensions is excluded from this run and reported, rather
+        # than silently feeding a degenerate result into the slot-count math.
+        # Records are identified by (item_code, revision): one bad revision
+        # must not take the valid revisions of the same item down with it.
+        problems = validate_all(boxes, x_dividers + y_dividers, layer_pads)
+        if problems:
+            bad_boxes    = {(b.item_code, b.revision) for b in boxes
+                            if f"Box {b.item_code} {b.revision}" in problems}
+            bad_dividers = {(d.item_code, d.revision) for d in x_dividers + y_dividers
+                            if f"Divider {d.item_code} {d.revision} ({d.axis})" in problems}
+            bad_pads     = {(p.item_code, p.revision) for p in layer_pads
+                            if f"Layer Pad {p.item_code} {p.revision}" in problems}
+            boxes       = [b for b in boxes if (b.item_code, b.revision) not in bad_boxes]
+            x_dividers  = [d for d in x_dividers if (d.item_code, d.revision) not in bad_dividers]
+            y_dividers  = [d for d in y_dividers if (d.item_code, d.revision) not in bad_dividers]
+            layer_pads  = [p for p in layer_pads if (p.item_code, p.revision) not in bad_pads]
 
-        saved_sets = session.query(PackagingSet).filter_by(active=True).all()
-        rules = session.query(PackagingRule).filter_by(active=True).all()
-        session.close()
+            details = "\n".join(f"• {label}: {'; '.join(msgs)}" for label, msgs in problems.items())
+            QMessageBox.warning(
+                self, "Excluded invalid materials",
+                "The following records have invalid geometry and were "
+                "excluded from this run:\n\n" + details +
+                "\n\nFix them in Materials before relying on results that "
+                "should have included them.")
 
         if not boxes:
             QMessageBox.warning(self, "No Boxes",
                                 "No boxes match the current filters.")
             return
 
+        common = dict(
+            prod_l=prod_l, prod_w=prod_w, prod_h=prod_h,
+            prod_weight_g=prod_weight_g,
+            boxes=boxes, x_dividers=x_dividers, y_dividers=y_dividers,
+            layer_pads=layer_pads, rules=rules,
+            esd_required=esd_only, pad_mode=pad_mode,
+        )
         if self._mode_exact.isChecked():
-            target = self._target_units_spin.value()
             solutions = run_optimizer_exact_units(
-                target_units=target,
-                prod_l=prod_l, prod_w=prod_w, prod_h=prod_h,
-                prod_weight_g=prod_weight_g,
-                boxes=boxes,
-                x_dividers=x_dividers, y_dividers=y_dividers,
-                layer_pads=layer_pads,
-                saved_sets=saved_sets, rules=rules,
-            )
+                target_units=self._target_units_spin.value(), **common)
         else:
-            solutions = run_optimizer(
-                prod_l=prod_l, prod_w=prod_w, prod_h=prod_h,
-                prod_weight_g=prod_weight_g,
-                boxes=boxes,
-                x_dividers=x_dividers, y_dividers=y_dividers,
-                layer_pads=layer_pads,
-                saved_sets=saved_sets, rules=rules,
-            )
+            solutions = run_optimizer(**common)
 
         self._solutions = solutions
         self._results_panel.update_results(solutions)
 
         if not solutions:
+            # Reset everything derived from the previous solution. Otherwise
+            # the old drawings stay on screen and changing the pallet height
+            # keeps redrawing a solution that is no longer in the results.
+            self._current_solution = None
+            self._export_btn.setEnabled(False)
+            for v in (self._view_top, self._view_front, self._view_side):
+                v.clear_view()
+            self._update_pallet_views()   # clears the pallet views too
+
+            hint = ""
+            if pad_mode == "require":
+                hint = ("\n\nLayer pad is set to 'Require pad' — no active pad "
+                        "both fits the box and covers the divider grid. Try "
+                        "'Auto', or check pad sizes in Materials.")
             QMessageBox.information(
                 self, "No Solutions",
-                "No valid packaging solutions found.")
-            self._save_set_btn.setEnabled(False)
+                "No valid packaging solutions found." + hint)
 
     # ── Solution selected → redraw views ──────────────────────────────────────
 
     def _on_solution_selected(self, sol: Solution):
         self._current_solution = sol
-        self._save_set_btn.setEnabled(True)
+        self._export_btn.setEnabled(True)
         draw_solution(sol, self._view_top, self._view_front, self._view_side)
         self._update_pallet_views()
+
+    # ── PDF export ────────────────────────────────────────────────────────────
+
+    def _export_pdf(self):
+        sol = self._current_solution
+        if sol is None:
+            return
+        default = f"package_{sol.box.item_code}_{sol.total_units}pcs.pdf"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export solution to PDF", default, "PDF files (*.pdf)")
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+
+        product, weight = self._run_product
+        try:
+            export_solution_pdf(path, sol, self._current_pallet_stack,
+                                product, weight)
+        except Exception as exc:   # e.g. file open in a viewer / no permission
+            QMessageBox.critical(self, "PDF export failed",
+                                 f"Could not write\n{path}\n\n{exc}")
+            return
+        self.statusBar().showMessage(f"Exported {path}", 8000)
 
     def _on_pallet_height_changed(self):
         # Recompute the pallet stack for the CURRENTLY selected box only —
@@ -393,16 +487,6 @@ class MainWindow(QMainWindow):
                           self._view_pallet_side)
 
     # ── Dialogs ───────────────────────────────────────────────────────────────
-
-    def _save_current_as_set(self):
-        if not self._current_solution:
-            return
-        dlg = SaveSetDialog(self._current_solution, parent=self)
-        if dlg.exec():
-            QMessageBox.information(self, "Saved", "Set saved successfully.")
-
-    def _open_sets_dialog(self):
-        ManageSetsDialog(self).exec()
 
     def _open_materials_dialog(self):
         dlg = MaterialsDialog(self)

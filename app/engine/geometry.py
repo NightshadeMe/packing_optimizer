@@ -67,6 +67,7 @@ def _build_grid(
     end_step, offset, step, slot_width,
     total_slots, multiplier, filled_count,
     run_a, run_b, orient, product_dim,
+    limit=None,
 ):
     pitch       = step + slot_width
     group_pitch = multiplier * pitch
@@ -77,7 +78,10 @@ def _build_grid(
     def line(pos):
         return (pos, run_a, pos, run_b) if orient == "v" else (run_a, pos, run_b, pos)
 
-    ghosts  = [line(base + i * pitch) for i in range(total_slots)]
+    # Ghost lines only mark "available slot positions"; clamp them to the box
+    # (limit) so they never get drawn outside it.
+    ghosts  = [line(base + i * pitch) for i in range(total_slots)
+               if limit is None or base + i * pitch <= limit]
     filled  = []
     origins = []
     for g in range(filled_count):
@@ -94,6 +98,7 @@ def _build_band(
     end_step, offset, step, slot_width,
     total_slots, multiplier, filled_count,
     product_dim, band_bottom, base_height, slot_depth,
+    limit=None,
 ):
     pitch       = step + slot_width
     group_pitch = multiplier * pitch
@@ -111,6 +116,8 @@ def _build_band(
 
     for i in range(total_slots):
         x = base + i * pitch
+        if limit is not None and x > limit:
+            break
         ghosts.append((x, slot_top, x, base_top))
 
     for g in range(filled_count):
@@ -140,13 +147,13 @@ def compute_top_view(sol: Solution) -> ViewGeometry:
         div_x.end_step_length, sol.x_offset,
         div_x.step_interval, div_x.slot_width,
         sol.x_slots_total, mx, sol.x_count,
-        0, yd, "v", p_l)
+        0, yd, "v", p_l, limit=xd)
 
     g_y, f_y, ys = _build_grid(
         div_y.end_step_length, sol.y_offset,
         div_y.step_interval, div_y.slot_width,
         sol.y_slots_total, my, sol.y_count,
-        0, xd, "h", p_w)
+        0, xd, "h", p_w, limit=yd)
 
     cells = [Rect(x, y, p_l, p_w) for x in xs for y in ys]
 
@@ -209,7 +216,7 @@ def compute_front_view(sol: Solution) -> ViewGeometry:
             div_x.end_step_length, sol.x_offset,
             div_x.step_interval, div_x.slot_width,
             sol.x_slots_total, mx, sol.x_count, p_l,
-            f_band_bot, div_x.base_height, div_x.slot_depth)
+            f_band_bot, div_x.base_height, div_x.slot_depth, limit=xd)
         ghost_lines  += g
         filled_lines += f
         base_rects   += br
@@ -230,10 +237,10 @@ def compute_front_view(sol: Solution) -> ViewGeometry:
         z += pad_thickness
 
     dim_lines += [
-        _dim_h(0, xd, -MARGIN * 0.7, f"X  {xd:.0f} mm"),
+        _dim_h(0, xd, H + MARGIN * 0.7, f"X  {xd:.0f} mm"),
         _dim_v(0, H,  -MARGIN * 0.7, f"Z  {H:.0f} mm"),
     ]
-    title = (xd / 2, H + MARGIN * 0.6,
+    title = (xd / 2, -MARGIN * 1.6,
              f"Front View (XZ)  —  {sol.layers} layer(s)")
     return ViewGeometry(Rect(0, 0, xd, H),
                         cells, ghost_lines, filled_lines, base_rects, title, dim_lines,
@@ -284,7 +291,7 @@ def compute_side_view(sol: Solution) -> ViewGeometry:
             div_y.end_step_length, sol.y_offset,
             div_y.step_interval, div_y.slot_width,
             sol.y_slots_total, my, sol.y_count, p_w,
-            f_band_bot, div_y.base_height, div_y.slot_depth)
+            f_band_bot, div_y.base_height, div_y.slot_depth, limit=yd)
         ghost_lines  += g
         filled_lines += f
         base_rects   += br
@@ -304,10 +311,10 @@ def compute_side_view(sol: Solution) -> ViewGeometry:
         z += pad_thickness
 
     dim_lines += [
-        _dim_h(0, yd, -MARGIN * 0.7, f"Y  {yd:.0f} mm"),
+        _dim_h(0, yd, H + MARGIN * 0.7, f"Y  {yd:.0f} mm"),
         _dim_v(0, H,  -MARGIN * 0.7, f"Z  {H:.0f} mm"),
     ]
-    title = (yd / 2, H + MARGIN * 0.6,
+    title = (yd / 2, -MARGIN * 1.6,
              f"Side View (YZ)  —  {sol.y_count} col(s)")
     return ViewGeometry(Rect(0, 0, yd, H),
                         cells, ghost_lines, filled_lines, base_rects, title, dim_lines,
@@ -415,10 +422,10 @@ def compute_pallet_front_view(stack: PalletStack) -> ViewGeometry:
         ghost_lines.append((0, stack_top_y, pl, stack_top_y))
 
     dim_lines += [
-        _dim_h(0, pl,    -MARGIN * 0.7, f"X  {pl:.0f} mm"),
+        _dim_h(0, pl,    H_env + MARGIN * 0.7, f"X  {pl:.0f} mm"),
         _dim_v(0, H_env, -MARGIN * 0.7, f"Z  {H_env:.0f} mm max"),
     ]
-    title = (pl / 2, H_env + MARGIN * 0.6,
+    title = (pl / 2, -MARGIN * 1.6,
              f"Pallet Front View (XZ)  —  {stack.layers} layer(s), "
              f"{stack.stack_height:.0f}/{H_env:.0f} mm")
     box_rect = Rect(0, 0, pl, H_env)
@@ -476,10 +483,10 @@ def compute_pallet_side_view(stack: PalletStack) -> ViewGeometry:
         ghost_lines.append((outline_x, stack_top_y, outline_x + pw, stack_top_y))
 
     dim_lines += [
-        _dim_h(outline_x, outline_x + pw, -MARGIN * 0.7, f"Y  {pw:.0f} mm"),
+        _dim_h(outline_x, outline_x + pw, H_env + MARGIN * 0.7, f"Y  {pw:.0f} mm"),
         _dim_v(0, H_env, outline_x - MARGIN * 0.7,        f"Z  {H_env:.0f} mm max"),
     ]
-    title = (outline_x + pw / 2, H_env + MARGIN * 0.6,
+    title = (outline_x + pw / 2, -MARGIN * 1.6,
              f"Pallet Side View (YZ)  —  {stack.count_y} col(s)")
     return ViewGeometry(Rect(outline_x, 0, pw, H_env),
                         cells, ghost_lines, filled_lines, base_rects, title, dim_lines,

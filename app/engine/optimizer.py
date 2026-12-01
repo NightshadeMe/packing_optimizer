@@ -4,20 +4,35 @@ Packaging Optimizer
 Three modes:
   - AUTO:       optimizer picks best box from all available
   - MANUAL:     user picks box, optimizer finds best divider combo
-  - EXACT_UNITS: user enters target unit count; optimizer returns
-                 best round-down and best round-up (or exact if found)
+  - EXACT_UNITS: user enters target unit count; optimizer returns the best
+                 exact match if one exists, AND the best round-down and
+                 best round-up alternatives, whichever of the three exist
+
+Result selection (all modes): every layout ("arrangement") is first expanded
+into pad variants. The headline of each result is the best-scoring pad for that
+layout; the next two best pads are kept as alternatives (Solution.pad_options).
+The returned results must also differ in their raster (cells per axis x layers,
+see _raster_key), so the 3 results are 3 genuinely different divider layouts
+rather than one layout repeated with different pads.
+
+Layer-pad policy (pad_mode) applies to every mode:
+  - "auto":    no-pad and every covering pad compete on score
+  - "require": only candidates that use a covering pad are considered
+  - "none":    pads are never used
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import permutations
 from typing import Optional
 
-from app.models.models import Box, Divider, LayerPad, PackagingSet, PackagingRule
+from app.models.models import Box, Divider, LayerPad, PackagingRule
 from app.engine.validator import dividers_interlock
 from app.engine.constraints import apply_rules
 
 SNUG_TOLERANCE = 40.0  # mm — max allowed gap between div top and box layer ceiling
+
+PAD_MODES = ("auto", "require", "none")
 
 
 # ── Solution dataclass ────────────────────────────────────────────────────────
@@ -65,10 +80,8 @@ class Solution:
     layer_pitch: float = 0.0
 
     score: float = 0.0
-    from_set: bool = False
-    set_name: Optional[str] = None
 
-    # Revision snapshot
+    # Revision snapshot (which exact material revisions this result used)
     box_revision: str = "REV-A"
     div_x_revision: str = "REV-A"
     div_y_revision: str = "REV-A"
@@ -77,6 +90,20 @@ class Solution:
     # Exact-units mode metadata
     unit_match: str = ""   # "exact" | "round_down" | "round_up" | ""
 
+    # Bill-of-material quantities for the physical parts of THIS result
+    # (div_x / div_y are the presented dividers, i.e. already swapped for
+    # rotated layouts). Every layer has its own grid and N cells need N+1
+    # walls, so n_div_x = (y_count+1)*layers and n_div_y = (x_count+1)*layers.
+    n_div_x: int = 0
+    n_div_y: int = 0
+    # Total material cost of one package (box + lid + dividers + pads).
+    total_material_cost: float = 0.0
+
+    # Pad variants of this exact layout, best first (index 0 is the best-scoring
+    # pad, up to 2 alternatives follow). Includes this solution itself. Each
+    # entry is a full Solution (own pad, cost, score, pad_count, ...).
+    pad_options: list = field(default_factory=list, repr=False, compare=False)
+
     @property
     def orientation_label(self) -> str:
         l, w, h = self.orientation
@@ -84,7 +111,23 @@ class Solution:
 
     @property
     def has_lid(self) -> bool:
-        return self.box.lid_code is not None
+        return self.box.active_lid is not None
+
+    @property
+    def esd_internals_rated(self) -> bool:
+        """
+        True if the parts that actually touch the product — both
+        dividers, and the pad too if one is used — are all ESD-rated.
+        This is what _build_candidates enforces when esd_required=True
+        (the box's own is_esd is irrelevant to that requirement — the box
+        doesn't touch the electronics). Kept as a property mainly so the
+        UI can note when a box that happens not to be ESD-rated is still
+        a fully valid match because everything touching the product is.
+        """
+        return (
+            self.div_x.is_esd and self.div_y.is_esd
+            and (self.layer_pad is None or self.layer_pad.is_esd)
+        )
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -176,41 +219,28 @@ def max_layers(box_height: float, layer_pitch: float, pad_thickness: float, has_
     return max(0, int(budget // pitch))
 
 
-def _pad_fit_score(pad: LayerPad, box: Box) -> Optional[float]:
+def _pad_fit_score(pad: LayerPad, box: Box,
+                   need_x: float = 0.0, need_y: float = 0.0) -> Optional[float]:
     """
-    Wasted footprint area (mm²) if `pad` is placed under `box`'s contents,
-    trying both orientations (a flat pad can be rotated 90°). Returns None
-    if it doesn't fit in either orientation, or if the pad has no recorded
-    dimensions (Fix #4 — pads with unknown length/width are never
-    auto-selected; see database/db.py migration notes for why some
-    existing rows may still be unset after upgrade).
+    Wasted footprint area (mm²) if `pad` is placed in `box`, trying both
+    90° orientations. Returns None if the pad doesn't fit.
+
+    A pad "fits" only if BOTH hold in the same orientation:
+      1. it is no bigger than the box floor (pad <= box), and
+      2. it covers the divider grid it sits on: pad >= (need_x, need_y),
+         where need_x / need_y are the outer extents of the grid along
+         box.length / box.width. (The old check only did (1), so a pad far
+         smaller than the grid still "fitted" and, being cheaper, won.)
+
+    Pads with unknown (None) length/width are never selected.
     """
     if pad.length is None or pad.width is None:
         return None
     options = []
-    if pad.length <= box.length and pad.width <= box.width:
-        options.append((box.length - pad.length) * (box.width - pad.width))
-    if pad.length <= box.width and pad.width <= box.length:
-        options.append((box.width - pad.length) * (box.length - pad.width))
+    for pl, pw in ((pad.length, pad.width), (pad.width, pad.length)):
+        if pl <= box.length and pw <= box.width and pl >= need_x and pw >= need_y:
+            options.append((box.length - pl) * (box.width - pw))
     return min(options) if options else None
-
-
-def _select_pad(layer_pads: list[LayerPad], box: Box) -> Optional[LayerPad]:
-    """
-    Fix #4 (High): previously always `layer_pads[0]` regardless of the box
-    — e.g. a 380x280mm pad would get attached to a 585x385mm box. Now picks
-    the best *fitting* pad (least wasted footprint area, cheapest as
-    tie-break), or None if nothing in the catalog actually fits.
-    """
-    scored = []
-    for p in layer_pads:
-        fit = _pad_fit_score(p, box)
-        if fit is not None:
-            scored.append((fit, p.material_cost, p))
-    if not scored:
-        return None
-    scored.sort(key=lambda t: (t[0], t[1]))
-    return scored[0][2]
 
 
 def _score_candidates(candidates: list[Solution]) -> None:
@@ -242,35 +272,17 @@ def _build_candidates(
     x_dividers: list[Divider],
     y_dividers: list[Divider],
     layer_pads: list[LayerPad],
-    saved_sets: list[PackagingSet],
     rules: list[PackagingRule],
+    esd_required: bool = False,
+    pad_mode: str = "auto",
 ) -> list[Solution]:
     """
     Core loop: enumerate all (box, div_x, div_y, orientation, pad option)
     combinations, apply rules, return unranked candidate list.
     """
+    if pad_mode not in PAD_MODES:
+        raise ValueError(f"pad_mode must be one of {PAD_MODES}, got {pad_mode!r}")
     candidates: list[Solution] = []
-
-    set_lookup: dict[tuple, PackagingSet] = {}
-    for s in saved_sets:
-        # Match on box + both dividers + pad + total_units + vertical_layers.
-        # Fix #5 (High): pad identity is now part of the key — previously a
-        # candidate could be badged "matches saved set X" while silently
-        # carrying a different pad than the one X actually specifies.
-        key_normal  = (s.box_code, s.box_revision,
-                       s.divider_x_code, s.divider_x_revision,
-                       s.divider_y_code, s.divider_y_revision,
-                       s.layer_pad_code, s.layer_pad_revision,
-                       s.total_units, s.vertical_layers)
-        key_rotated = (s.box_code, s.box_revision,
-                       s.divider_y_code, s.divider_y_revision,
-                       s.divider_x_code, s.divider_x_revision,
-                       s.layer_pad_code, s.layer_pad_revision,
-                       s.total_units, s.vertical_layers)
-        if key_normal not in set_lookup:
-            set_lookup[key_normal]  = s
-        if key_rotated not in set_lookup:
-            set_lookup[key_rotated] = s
 
     for box in boxes:
         fit_x = [d for d in x_dividers
@@ -287,17 +299,18 @@ def _build_candidates(
         if not valid_pairs:
             continue
 
-        # Best-fitting pad for this box's footprint, if any fits at all.
-        # We always also consider "no pad" as a distinct, legitimate
-        # candidate (not every design needs a foam layer pad between
-        # dividers) — the two are scored independently and let the ranking
-        # + saved-set matching sort out which one is actually correct for
-        # a given design. See the accompanying write-up for the tradeoff
-        # this implies for scoring.
-        best_pad = _select_pad(layer_pads, box)
-        pad_options: list[Optional[LayerPad]] = [None] if best_pad is None else [None, best_pad]
+        # Pads are filtered per candidate (below): whether a pad covers the
+        # grid depends on how many cells the grid has, which isn't known
+        # until the divider/orientation combination is evaluated.
+        usable_pads = [] if pad_mode == "none" else layer_pads
 
-        has_lid = box.lid_code is not None
+        # active_lid (not lid_code / .lid directly): a box can still point
+        # at a lid_code for a lid that's since been deactivated. Treating
+        # that as "no lid" here — rather than trusting the raw FK — keeps
+        # every lid-aware calculation (pad count, cost, pallet height)
+        # consistent the moment a lid is retired, with no separate
+        # migration or reference-cleanup step needed.
+        has_lid = box.active_lid is not None
 
         for div_x, div_y in valid_pairs:
             tested_orientations: set = set()
@@ -319,6 +332,12 @@ def _build_candidates(
                     if (p_l, p_w, axis_tag) in tested_orientations:
                         continue
                     tested_orientations.add((p_l, p_w, axis_tag))
+
+                    # A divider can't be longer than the box side it lies
+                    # along. The pre-filter above only checks "fits at least
+                    # one side"; each axis assignment must be checked here.
+                    if div_x.length > calc_x_dim or div_y.length > calc_y_dim:
+                        continue
 
                     mx = find_multiplier(div_x.step_interval, p_l)
                     my = find_multiplier(div_y.step_interval, p_w)
@@ -354,7 +373,35 @@ def _build_candidates(
                     if p_h > cell_ceiling:
                         continue
 
+                    # Outer extent of the divider grid (incl. closing wall)
+                    # along each calc axis, then mapped onto box.length /
+                    # box.width so the pad can be compared to the box axes.
+                    span_x = x_count * mx * (div_x.step_interval + div_x.slot_width) + div_x.slot_width
+                    span_y = y_count * my * (div_y.step_interval + div_y.slot_width) + div_y.slot_width
+                    if axis_tag == "normal":
+                        need_len, need_wid = span_x, span_y
+                    else:
+                        need_len, need_wid = span_y, span_x
+
+                    pad_options: list[Optional[LayerPad]] = []
+                    if pad_mode != "require":
+                        pad_options.append(None)
+                    covering = [(_pad_fit_score(p, box, need_len, need_wid), p.material_cost, p)
+                                for p in usable_pads]
+                    pad_options += [p for fit, _, p in sorted(
+                        (c for c in covering if c[0] is not None),
+                        key=lambda t: (t[0], t[1]))]
+
                     for pad in pad_options:
+                        if esd_required:
+                            # Everything that touches the product must be
+                            # ESD-rated: both dividers, and the pad if used.
+                            # The box's own is_esd does not count (the box
+                            # doesn't touch the electronics).
+                            if not (div_x.is_esd and div_y.is_esd
+                                    and (pad is None or pad.is_esd)):
+                                continue
+
                         pad_thickness = pad.thickness if pad else 0.0
                         layers = max_layers(box.height, layer_pitch, pad_thickness, has_lid)
                         if layers <= 0:
@@ -370,13 +417,6 @@ def _build_candidates(
                         pad_code = pad.item_code if pad else None
                         pad_rev  = pad.revision if pad else None
 
-                        _set_key = (box.item_code, box.revision,
-                                    div_x.item_code, div_x.revision,
-                                    div_y.item_code, div_y.revision,
-                                    pad_code, pad_rev,
-                                    total_units, layers)
-                        matched_set = set_lookup.get(_set_key)
-
                         result_sig = (box.item_code, box.revision,
                                       div_x.item_code, div_x.revision,
                                       div_y.item_code, div_y.revision,
@@ -385,14 +425,20 @@ def _build_candidates(
                             continue
                         tested_results.add(result_sig)
 
-                        lid_cost  = box.lid.material_cost if box.lid else 0.0
-                        # Lid-aware pad count (user-specified rule): no
-                        # bottom pad needed when the box has a lid.
+                        lid_cost  = box.active_lid.material_cost if box.active_lid else 0.0
+                        # Lid-aware pad count: no bottom pad when box has a lid.
                         pad_count = (layers if has_lid else layers + 1) if pad else 0
                         pad_cost  = (pad.material_cost * pad_count) if pad else 0.0
+
+                        # Divider quantities. Every layer has its own grid, and
+                        # a grid of N cells needs N+1 walls (closing wall).
+                        #   div_x runs along X and separates the y_count cells
+                        #   div_y runs along Y and separates the x_count cells
+                        n_div_x = (y_count + 1) * layers
+                        n_div_y = (x_count + 1) * layers
                         total_mat = (box.material_cost + lid_cost
-                                     + div_x.material_cost * y_count
-                                     + div_y.material_cost * x_count
+                                     + div_x.material_cost * n_div_x
+                                     + div_y.material_cost * n_div_y
                                      + pad_cost)
                         cpu = total_mat / total_units if total_units > 0 else float("inf")
 
@@ -401,8 +447,8 @@ def _build_candidates(
                             pad_w = (pad.material_weight * pad_count) if pad else 0.0
                             total_weight = (
                                 box.material_weight
-                                + div_x.material_weight * y_count
-                                + div_y.material_weight * x_count
+                                + div_x.material_weight * n_div_x
+                                + div_y.material_weight * n_div_y
                                 + pad_w
                                 + prod_weight_g * total_units
                             )
@@ -422,6 +468,7 @@ def _build_candidates(
                             s_xsl, s_ysl = y_slots, x_slots
                             s_dx_rev = div_y.revision
                             s_dy_rev = div_x.revision
+                            s_ndx, s_ndy = n_div_y, n_div_x
                             s_orientation = (p_w, p_l, p_h)  # swap: p_w now runs along X
                         else:
                             s_div_x, s_div_y = div_x, div_y
@@ -431,6 +478,7 @@ def _build_candidates(
                             s_xsl, s_ysl = x_slots, y_slots
                             s_dx_rev = div_x.revision
                             s_dy_rev = div_y.revision
+                            s_ndx, s_ndy = n_div_x, n_div_y
                             s_orientation = perm
 
                         candidates.append(Solution(
@@ -446,15 +494,56 @@ def _build_candidates(
                             layer_pitch=layer_pitch,
                             cost_per_unit=cpu,
                             total_weight_g=total_weight,
-                            from_set=matched_set is not None,
-                            set_name=matched_set.name if matched_set else None,
                             box_revision=box.revision,
                             div_x_revision=s_dx_rev,
                             div_y_revision=s_dy_rev,
                             layer_pad_revision=pad_rev,
+                            n_div_x=s_ndx, n_div_y=s_ndy,
+                            total_material_cost=total_mat,
                         ))
 
     return candidates
+
+
+# ── Result selection: pad variants + distinct rasters ────────────────────────
+
+PAD_OPTIONS_PER_RESULT = 3   # best pad + 2 alternatives
+
+
+def _arrangement_key(sol: Solution) -> tuple:
+    """Identity of a physical layout, ignoring the layer pad. Candidates that
+    share this key are pad variants of one layout (same units, same layers)."""
+    return (sol.box.item_code, sol.box.revision,
+            sol.div_x.item_code, sol.div_x.revision,
+            sol.div_y.item_code, sol.div_y.revision,
+            sol.orientation, sol.x_count, sol.y_count, sol.layers)
+
+
+def _raster_key(sol: Solution) -> tuple:
+    """What makes two results 'the same raster': the same cell counts per axis
+    (order ignored: 3x7 and 7x3 are the same grid turned 90 degrees) and the
+    same number of layers, i.e. the same divider quantities."""
+    return (tuple(sorted((sol.x_count, sol.y_count))), sol.layers)
+
+
+def _index_arrangements(candidates: list[Solution]) -> dict[tuple, list[Solution]]:
+    """Group scored candidates into arrangements; each group's pad variants are
+    sorted best score first."""
+    index: dict[tuple, list[Solution]] = {}
+    for sol in candidates:
+        index.setdefault(_arrangement_key(sol), []).append(sol)
+    for variants in index.values():
+        variants.sort(key=lambda s: s.score, reverse=True)
+    return index
+
+
+def _attach_pad_options(head: Solution, index: dict[tuple, list[Solution]]) -> Solution:
+    """Give `head` (the best pad of its arrangement) its alternatives. The same
+    list is shared by all variants so the UI can switch between them."""
+    options = index[_arrangement_key(head)][:PAD_OPTIONS_PER_RESULT]
+    for variant in options:
+        variant.pad_options = options
+    return options[0]
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -466,32 +555,39 @@ def run_optimizer(
     x_dividers: list[Divider],
     y_dividers: list[Divider],
     layer_pads: list[LayerPad],
-    saved_sets: list[PackagingSet],
     rules: list[PackagingRule],
     top_n: int = 3,
+    esd_required: bool = False,
+    pad_mode: str = "auto",
 ) -> list[Solution]:
     """Standard auto/manual mode — return top_n by score."""
     candidates = _build_candidates(
         prod_l, prod_w, prod_h, prod_weight_g,
-        boxes, x_dividers, y_dividers, layer_pads, saved_sets, rules)
+        boxes, x_dividers, y_dividers, layer_pads, rules,
+        esd_required=esd_required, pad_mode=pad_mode)
 
     if not candidates:
         return []
 
     _score_candidates(candidates)
-    candidates.sort(key=lambda s: s.score, reverse=True)
+    index = _index_arrangements(candidates)
 
-    # Take top_n by score only
-    top = candidates[:top_n]
-
-    # If no saved set appears in the top results, append the highest-scoring
-    # saved-set candidate as an extra result (position top_n+1).
-    if not any(s.from_set for s in top):
-        set_candidates = [s for s in candidates[top_n:] if s.from_set]
-        if set_candidates:
-            top.append(set_candidates[0])
-
-    return top
+    # One head per arrangement = its best pad. Rank the heads, then walk down
+    # the ranking keeping only the first head of each raster, so the top_n
+    # results differ in divider counts.
+    heads = sorted((variants[0] for variants in index.values()),
+                   key=lambda s: s.score, reverse=True)
+    results: list[Solution] = []
+    seen_rasters: set = set()
+    for head in heads:
+        key = _raster_key(head)
+        if key in seen_rasters:
+            continue
+        seen_rasters.add(key)
+        results.append(_attach_pad_options(head, index))
+        if len(results) == top_n:
+            break
+    return results
 
 
 def run_optimizer_exact_units(
@@ -502,27 +598,35 @@ def run_optimizer_exact_units(
     x_dividers: list[Divider],
     y_dividers: list[Divider],
     layer_pads: list[LayerPad],
-    saved_sets: list[PackagingSet],
     rules: list[PackagingRule],
+    esd_required: bool = False,
+    pad_mode: str = "auto",
 ) -> list[Solution]:
     """
     Exact-units mode.
-    Finds all achievable unit counts, then returns:
+    Finds all achievable unit counts, then returns up to 3 results:
       - Best exact match (if any), labelled "exact"
       - Best round-down (largest count < target), labelled "round_down"
       - Best round-up   (smallest count > target), labelled "round_up"
-    Exact match is shown as both round_down and round_up slots if found.
-    Result list has at most 3 entries (exact/down/up), each the best-scored
-    candidate for that unit count band.
+
+    Second-pass fix: an exact match used to suppress round_down/round_up
+    entirely (early-return with just one result), which contradicted this
+    docstring. Now all three are independently computed and returned
+    whenever they exist — seeing an exact match doesn't mean the nearest
+    alternatives aren't still useful context (e.g. if the exact match
+    turns out impractical for some other reason, like cost or a preferred
+    box not being part of it).
     """
     candidates = _build_candidates(
         prod_l, prod_w, prod_h, prod_weight_g,
-        boxes, x_dividers, y_dividers, layer_pads, saved_sets, rules)
+        boxes, x_dividers, y_dividers, layer_pads, rules,
+        esd_required=esd_required, pad_mode=pad_mode)
 
     if not candidates:
         return []
 
     _score_candidates(candidates)
+    index = _index_arrangements(candidates)
 
     # Group by total_units
     by_units: dict[int, list[Solution]] = {}
@@ -537,24 +641,23 @@ def run_optimizer_exact_units(
     results: list[Solution] = []
 
     # Exact match
+    def _finish(best: Solution, label: str) -> Solution:
+        best = _attach_pad_options(best, index)
+        for variant in best.pad_options:      # label survives a pad switch
+            variant.unit_match = label
+        return best
+
     if target_units in by_units:
-        best = by_units[target_units][0]
-        best.unit_match = "exact"
-        results.append(best)
-        return results   # exact found — no need for round down/up
+        results.append(_finish(by_units[target_units][0], "exact"))
 
     # Round down: largest count strictly less than target
     down_counts = [c for c in all_counts if c < target_units]
     if down_counts:
-        best_down = by_units[max(down_counts)][0]
-        best_down.unit_match = "round_down"
-        results.append(best_down)
+        results.append(_finish(by_units[max(down_counts)][0], "round_down"))
 
     # Round up: smallest count strictly greater than target
     up_counts = [c for c in all_counts if c > target_units]
     if up_counts:
-        best_up = by_units[min(up_counts)][0]
-        best_up.unit_match = "round_up"
-        results.append(best_up)
+        results.append(_finish(by_units[min(up_counts)][0], "round_up"))
 
     return results

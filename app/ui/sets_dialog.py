@@ -293,30 +293,31 @@ class SetEditDialog(QDialog):
         btns.rejected.connect(self.reject)
         form.addRow(btns)
 
-    def _sanity_check_new_set(self, box: Box, dx: Divider, dy: Divider) -> bool:
+    def _sanity_check_set(self, box: Box, dx: Divider, dy: Divider) -> bool:
         """
-        Fix #11 (adapted): a manually-created set has no product dimensions
-        recorded, so we can't recompute an achievable grid the way the
-        optimizer would (that needs a product L/W to pick a slot
-        multiplier). What we CAN check without a product:
-          - the two dividers actually interlock at all (previously
-            unchecked in this dialog — you could save a physically
-            impossible pair);
+        A saved set has no product dimensions recorded, so we can't
+        recompute an achievable grid the way the optimizer would (that
+        needs a product L/W to pick a slot multiplier). What we CAN check
+        without a product:
+          - the two dividers actually interlock at all;
           - the entered layer count doesn't exceed what's physically
             possible given box height, divider height(s), pad thickness,
-            and the lid rule (Fix #1's max_layers, the same formula the
-            optimizer itself now uses);
+            and the lid rule (max_layers — the same formula the optimizer
+            itself uses);
           - the entered "Expected pads" matches what the lid rule implies
             for the entered layer count.
         These are warnings, not hard blocks — returns False only if the
-        user chooses not to proceed after seeing them.
+        user chooses not to proceed after seeing them. Second-pass fix:
+        this used to only run when creating a new set — layers/pad/
+        Expected-pads could be edited on an existing set with zero
+        re-validation. Now called from both the create and edit paths.
         """
         problems = []
 
         if not dividers_interlock(dx, dy):
             problems.append(
                 f"Divider {dx.item_code} (X) and {dy.item_code} (Y) do not "
-                f"interlock (base_height/slot_depth mismatch beyond tolerance).")
+                f"interlock (base_height/slot_depth/slot_width mismatch beyond tolerance).")
 
         pad_data = self._pad_combo.currentData()
         pad = None
@@ -325,7 +326,7 @@ class SetEditDialog(QDialog):
             pad = session.get(LayerPad, pad_data)
             session.close()
 
-        has_lid = box.lid_code is not None
+        has_lid = box.active_lid is not None
         layer_pitch = max(dx.total_height, dy.total_height)
         pad_thickness = pad.thickness if pad else 0.0
         possible = max_layers(box.height, layer_pitch, pad_thickness, has_lid)
@@ -369,7 +370,7 @@ class SetEditDialog(QDialog):
             box = session.get(Box, box_data)
             dx  = session.get(Divider, dx_data)
             dy  = session.get(Divider, dy_data)
-            if not self._sanity_check_new_set(box, dx, dy):
+            if not self._sanity_check_set(box, dx, dy):
                 session.close()
                 return
             ps = PackagingSet(
@@ -383,6 +384,16 @@ class SetEditDialog(QDialog):
             session.add(ps)
         else:
             ps = session.get(PackagingSet, ps.set_id)
+            # Box/dividers aren't editable here, but the sanity check still
+            # needs them — resolve from the set's own stored references
+            # (NOT from _box_combo/_dx_combo/_dy_combo, which are hidden
+            # and unselected in edit mode, not tied to this set).
+            box = session.get(Box, (ps.box_code, ps.box_revision))
+            dx  = session.get(Divider, (ps.divider_x_code, ps.divider_x_revision))
+            dy  = session.get(Divider, (ps.divider_y_code, ps.divider_y_revision))
+            if box and dx and dy and not self._sanity_check_set(box, dx, dy):
+                session.close()
+                return
             ps.name        = self._name.text().strip()
             ps.description = self._desc.text().strip() or None
             ps.layer_pad_code     = pad_code
