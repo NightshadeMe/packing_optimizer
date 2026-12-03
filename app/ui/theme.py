@@ -10,14 +10,22 @@ White is a brand colour; greys/tints of the dark blue are used for text and
 backgrounds. The corporate font is Soho Std: used when installed, otherwise
 Segoe UI. The solid "woosh" arrow is used as graphic element / bullet.
 
-Optional logo: a light/white version at  app/assets/gpv_logo.png  is shown at
-the right of the header band (app) and of every PDF page header.
+Logos (SVG, in app/static/logos/):
+    GPV_Logo_White.svg                  header band — app window and every PDF page
+    Accomplish_more_Solid_Dark_green.svg  footer — app status bar and every PDF page
+They are drawn as vectors (sharp at any size, also inside the PDF). If a file
+is missing the header/footer falls back to the woosh + text, so the app never
+fails because of a logo.
 """
 
 import os
+from functools import lru_cache
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPalette, QPolygonF
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import (
+    QBitmap, QColor, QFont, QImage, QPainter, QPalette, QPolygonF, QRegion,
+)
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QWidget
 
 from app.graphics.views import Palette
@@ -37,8 +45,10 @@ TINT_GREEN = QColor("#e3f2ed")    # selected / total-row tint
 DISABLED   = QColor("#a9c2bc")
 
 FONT_FAMILIES = ("Soho Std", "Segoe UI", "Arial")
-LOGO_PATH = os.path.normpath(os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "assets", "gpv_logo.png"))
+LOGO_DIR = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "static", "logos"))
+HEADER_LOGO_FILE = "GPV_Logo_White.svg"
+FOOTER_LOGO_FILE = "Accomplish_more_Solid_Dark_green.svg"
 
 # Branded colours for the drawings (used by the app views and the PDF)
 GPV_PALETTE = Palette(
@@ -80,12 +90,72 @@ def paint_woosh(p: QPainter, x: float, y: float, h: float, color: QColor):
     p.restore()
 
 
-def load_logo() -> QImage | None:
-    if os.path.isfile(LOGO_PATH):
-        img = QImage(LOGO_PATH)
-        if not img.isNull():
-            return img
-    return None
+class SvgLogo:
+    """A vector logo cropped to its real artwork.
+
+    Logo exports usually sit on a much larger canvas (the tagline file is an
+    A4-sized page with the artwork in a thin strip), so drawing the file as-is
+    would give a tiny, off-centre logo. The artwork bounds are measured once
+    by rendering the SVG and finding the non-transparent area; the renderer's
+    viewBox is then set to exactly that.
+    """
+
+    _MEASURE_WIDTH = 1600     # px used to measure the bounds (precision ~0.1 %)
+
+    def __init__(self, path: str):
+        self._renderer = QSvgRenderer(path)
+        self.valid = self._renderer.isValid()
+        self.aspect = 1.0                      # width / height of the artwork
+        if not self.valid:
+            return
+        canvas = self._renderer.viewBoxF()
+        w = self._MEASURE_WIDTH
+        h = max(1, int(w * canvas.height() / canvas.width()))
+        img = QImage(w, h, QImage.Format_ARGB32)
+        img.fill(0)
+        p = QPainter(img)
+        self._renderer.render(p)
+        p.end()
+        box = QRegion(QBitmap.fromImage(img.createAlphaMask())).boundingRect()
+        if box.isEmpty():                      # nothing drawn: keep full canvas
+            self._art = QRectF(canvas)
+        else:
+            k = canvas.width() / w
+            pad = 1.0                          # one measuring pixel of safety
+            self._art = QRectF(canvas.x() + box.x() * k - pad,
+                               canvas.y() + box.y() * k - pad,
+                               box.width() * k + 2 * pad,
+                               box.height() * k + 2 * pad).intersected(canvas)
+        self._renderer.setViewBox(self._art)
+        self.aspect = self._art.width() / self._art.height()
+
+    def width_for_height(self, height: float) -> float:
+        return height * self.aspect
+
+    def paint(self, painter: QPainter, x: float, y: float, height: float) -> float:
+        """Draw with its top-left at (x, y); returns the drawn width."""
+        w = self.width_for_height(height)
+        self._renderer.render(painter, QRectF(x, y, w, height))
+        return w
+
+
+@lru_cache(maxsize=None)
+def _load_logo(filename: str) -> SvgLogo | None:
+    path = os.path.join(LOGO_DIR, filename)
+    if not os.path.isfile(path):
+        return None
+    logo = SvgLogo(path)
+    return logo if logo.valid else None
+
+
+def header_logo() -> SvgLogo | None:
+    """White GPV logo for dark-blue header bands (None if the file is missing)."""
+    return _load_logo(HEADER_LOGO_FILE)
+
+
+def footer_logo() -> SvgLogo | None:
+    """'Accomplish more' tagline logo for footers on a light background."""
+    return _load_logo(FOOTER_LOGO_FILE)
 
 
 # ── Application-wide style ───────────────────────────────────────────────────
@@ -202,15 +272,17 @@ def apply_theme(app: QApplication):
 # ── Header band ──────────────────────────────────────────────────────────────
 
 class BrandHeader(QWidget):
-    """Dark-blue band across the top of the window: woosh, white title and
-    (when a logo file is present) the logo at the right."""
+    """Dark-blue band across the top of the window: GPV logo, then the white
+    title. Falls back to the woosh and a 'GPV GROUP' text if the logo file is
+    missing."""
 
-    HEIGHT = 52
+    HEIGHT = 56
+    LOGO_H = 30
 
     def __init__(self, title: str = "Packaging Optimizer", parent=None):
         super().__init__(parent)
         self._title = title
-        self._logo = load_logo()
+        self._logo = header_logo()
         self.setFixedHeight(self.HEIGHT)
 
     def paintEvent(self, _event):
@@ -219,24 +291,48 @@ class BrandHeader(QWidget):
         w, h = self.width(), self.height()
         p.fillRect(0, 0, w, h, DARK_BLUE)
 
-        paint_woosh(p, 18, h / 2 - 12, 24, DIGITAL_GREEN)
+        x = 18.0
+        if self._logo is not None:
+            x += self._logo.paint(p, x, (h - self.LOGO_H) / 2, self.LOGO_H)
+            x += 16
+            p.setPen(QColor(255, 255, 255, 70))          # thin divider
+            p.drawLine(int(x), int(h * 0.28), int(x), int(h * 0.72))
+            x += 16
+        else:
+            paint_woosh(p, x, h / 2 - 12, 24, DIGITAL_GREEN)
+            x += 36
+            f = brand_font(8, True)
+            f.setLetterSpacing(QFont.AbsoluteSpacing, 1.6)
+            p.setFont(f)
+            p.setPen(DIGITAL_GREEN)
+            p.drawText(QRectF(0, 0, w - 18, h), int(Qt.AlignRight | Qt.AlignVCenter),
+                       "GPV GROUP")
 
         p.setPen(WHITE)
         p.setFont(brand_font(15, True))
-        p.drawText(QRectF(54, 0, w * 0.6, h), int(Qt.AlignLeft | Qt.AlignVCenter),
+        p.drawText(QRectF(x, 0, w - x, h), int(Qt.AlignLeft | Qt.AlignVCenter),
                    self._title)
+        p.end()
 
-        right = w - 18
+
+class FooterLogo(QWidget):
+    """The 'Accomplish more' logo, for the window's status bar (light bg)."""
+
+    LOGO_H = 18
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._logo = footer_logo()
         if self._logo is not None:
-            lh = 30.0
-            lw = lh * self._logo.width() / self._logo.height()
-            p.drawImage(QRectF(right - lw, (h - lh) / 2, lw, lh), self._logo)
-            right -= lw + 14
+            self.setFixedSize(QSize(int(self._logo.width_for_height(self.LOGO_H)) + 12,
+                                    self.LOGO_H + 8))
+        else:
+            self.setFixedSize(0, 0)
 
-        f = brand_font(8, True)
-        f.setLetterSpacing(QFont.AbsoluteSpacing, 1.6)
-        p.setFont(f)
-        p.setPen(DIGITAL_GREEN)
-        p.drawText(QRectF(0, 0, right, h), int(Qt.AlignRight | Qt.AlignVCenter),
-                   "GPV GROUP")
+    def paintEvent(self, _event):
+        if self._logo is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        self._logo.paint(p, 6, 4, self.LOGO_H)
         p.end()

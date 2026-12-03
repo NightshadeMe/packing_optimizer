@@ -15,9 +15,10 @@ from app.engine.material_validation import validate_all
 from app.graphics.views import PackagingView, draw_solution, draw_pallet_stack
 from app.ui.results_panel import ResultsPanel
 from app.ui.rules_dialog import RulesDialog
+from app.ui.lock import materials_lock
 from app.ui.materials_dialog import MaterialsDialog
 from app.ui.pdf_export import export_solution_pdf
-from app.ui.theme import BrandHeader, DARK_BLUE, GPV_PALETTE
+from app.ui.theme import BrandHeader, DARK_BLUE, FooterLogo, GPV_PALETTE
 
 
 class MainWindow(QMainWindow):
@@ -45,6 +46,9 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
         outer.addWidget(BrandHeader("Packaging Optimizer"))
+        # Footer: the status bar (export messages on the left) carries the
+        # "Accomplish more" logo on the right.
+        self.statusBar().addPermanentWidget(FooterLogo())
 
         body = QWidget()
         outer.addWidget(body, stretch=1)
@@ -275,9 +279,10 @@ class MainWindow(QMainWindow):
         parent_layout.addWidget(self._export_btn)
 
         row = QHBoxLayout()
-        mat_btn = QPushButton("🗄  Materials")
-        mat_btn.clicked.connect(self._open_materials_dialog)
-        row.addWidget(mat_btn)
+        self._materials_btn = QPushButton()
+        self._materials_btn.clicked.connect(self._open_materials_dialog)
+        self._update_materials_btn()
+        row.addWidget(self._materials_btn)
 
         rules_btn = QPushButton("⚙  Rules")
         rules_btn.clicked.connect(self._open_rules_dialog)
@@ -488,7 +493,20 @@ class MainWindow(QMainWindow):
 
     # ── Dialogs ───────────────────────────────────────────────────────────────
 
+    def _update_materials_btn(self):
+        """🔒 until the password has been entered this session, then 🔓."""
+        unlocked = materials_lock.unlocked
+        self._materials_btn.setText("🔓  Materials" if unlocked else "🔒  Materials")
+        self._materials_btn.setToolTip(
+            "Unlocked for this session" if unlocked
+            else "Password protected — you will be asked for the password")
+
     def _open_materials_dialog(self):
+        # Password gate: asks once per session (see ui/lock.py). A wrong
+        # password, Cancel or a missing .env keeps Materials closed.
+        if not materials_lock.request_access(self):
+            return
+        self._update_materials_btn()
         dlg = MaterialsDialog(self)
         dlg.exec()
         # Refresh combos in case materials changed

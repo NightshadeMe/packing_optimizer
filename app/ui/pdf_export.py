@@ -13,8 +13,8 @@ reconciled with the optimizer's cost/unit.
 Branding: GPV Group brand guide (Nov 2023) — dark blue / dark green / light
 green, the solid "woosh" arrow as graphic element and bullet, white type on
 dark blue. Corporate font Soho Std is used if installed, else Segoe UI.
-Optional: drop a logo for dark backgrounds (white/light version) at
-app/assets/gpv_logo.png and it appears at the right of the page header.
+Logos: the white GPV logo in the page header and the "Accomplish more" logo in
+the page footer, both SVG from app/static/logos/ (drawn as vectors).
 
 Layout of the drawing pages: all three drawings share ONE scale (so a 585 mm
 side is the same length in every view) and are centred on the same vertical
@@ -24,7 +24,9 @@ axis through the middle of the box, and the stack is centred on the page.
 from datetime import datetime
 
 from PySide6.QtCore import QMarginsF, QRectF, Qt
-from PySide6.QtGui import QFont, QFontMetrics, QPageSize, QPainter, QPdfWriter, QPen
+from PySide6.QtGui import (
+    QColor, QFont, QFontMetrics, QPageSize, QPainter, QPdfWriter, QPen,
+)
 
 from app.engine.bom import BomLine, bom_total, build_bom
 from app.engine.geometry import (
@@ -36,7 +38,8 @@ from app.engine.pallet import PalletStack
 from app.graphics.views import PackagingView
 from app.ui.theme import (
     DARK_BLUE, DARK_GREEN, DIGITAL_GREEN, FONT_FAMILIES, GPV_PALETTE,
-    LIGHT_GREEN, MUTED, RULE, TINT_GREEN, WHITE, load_logo, paint_woosh,
+    LIGHT_GREEN, MUTED, RULE, TINT_GREEN, WHITE, footer_logo, header_logo,
+    paint_woosh,
 )
 
 DPI = 96                      # 96 dpi so scene text sizes match the on-screen views
@@ -86,20 +89,24 @@ class _Page:
         self.p.drawLine(self.left, int(y), self.right, int(y))
 
     def header(self, title: str, right: str):
-        """Full-bleed dark-blue band: woosh + white title (+ optional logo)."""
+        """Full-bleed dark-blue band: GPV logo, divider, white title, date at
+        the right. Falls back to woosh + title if the logo file is missing."""
         self.p.fillRect(QRectF(0, 0, self.w, HEADER_H), DARK_BLUE)
-        _woosh(self.p, self.left, HEADER_H / 2 - 13, 26, DIGITAL_GREEN)
-        self.text(self.left + 36, 0, self.content_w * 0.7, HEADER_H, title,
-                  size=19, bold=True, color=WHITE)
 
-        right_x = self.right
-        img = load_logo()
-        if img is not None:
+        x = float(self.left)
+        logo = header_logo()
+        if logo is not None:
             lh = 34.0
-            lw = lh * img.width() / img.height()
-            self.p.drawImage(QRectF(self.right - lw, (HEADER_H - lh) / 2, lw, lh), img)
-            right_x = self.right - lw - 16
-        self.text(self.left, 0, right_x - self.left, HEADER_H, right, size=9,
+            x += logo.paint(self.p, x, (HEADER_H - lh) / 2, lh) + 16
+            self.p.setPen(QPen(QColor(255, 255, 255, 70), 1))
+            self.p.drawLine(int(x), int(HEADER_H * 0.28), int(x), int(HEADER_H * 0.72))
+            x += 16
+        else:
+            _woosh(self.p, x, HEADER_H / 2 - 13, 26, DIGITAL_GREEN)
+            x += 36
+        self.text(x, 0, self.right - x, HEADER_H, title, size=19, bold=True,
+                  color=WHITE)
+        self.text(self.left, 0, self.content_w, HEADER_H, right, size=9,
                   color=WHITE, align=Qt.AlignRight | Qt.AlignVCenter)
 
     def heading(self, y, title) -> float:
@@ -109,17 +116,17 @@ class _Page:
         return y + 38
 
     def footer(self, page_no, total):
+        """'Accomplish more' logo at the left, page number at the right."""
         y = self.h - 34
         self.rule(y - 4, RULE, 0.8)
-        _woosh(self.p, self.left, y + 5, 9, LIGHT_GREEN)
-        f = self.font(7.5, True)
-        f.setLetterSpacing(QFont.AbsoluteSpacing, 1.2)
-        self.p.setFont(f)
-        self.p.setPen(DARK_BLUE)
-        self.p.drawText(QRectF(self.left + 16, y, 120, 18),
-                        int(Qt.AlignLeft | Qt.AlignVCenter), "GPV GROUP")
-        self.text(self.left + 100, y, 300, 18, "PACKAGING OPTIMIZER", size=7.5,
-                  color=MUTED)
+        logo = footer_logo()
+        if logo is not None:
+            lh = 15.0
+            logo.paint(self.p, self.left, y + 1, lh)
+        else:
+            _woosh(self.p, self.left, y + 5, 9, LIGHT_GREEN)
+            self.text(self.left + 16, y, 300, 18, "GPV GROUP · PACKAGING OPTIMIZER",
+                      size=7.5, bold=True, color=DARK_BLUE)
         self.text(self.left, y, self.content_w, 18, f"Page {page_no} of {total}",
                   size=8, color=MUTED, align=Qt.AlignRight | Qt.AlignVCenter)
 
