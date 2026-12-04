@@ -4,6 +4,7 @@ PDF export of one packaging solution.
 Page 1  summary + bill of material (every part, quantity, unit price, line total)
 Page 2  box drawings:    top / front / side view
 Page 3  pallet drawings: top / front / side view
+Page 4  3D preview renderings (isometric; only when the 3D view could be rendered)
 
 Uses Qt's QPdfWriter (no extra dependency). The drawings are rendered from the
 same scenes the on-screen views use (PackagingView.render_to), so the PDF
@@ -271,6 +272,31 @@ def _draw_views_page(pg: _Page, title, subtitle, views, page_no, pages):
     pg.footer(page_no, pages)
 
 
+def _draw_3d_page(pg: _Page, sol, images: list, page_no: int, pages: int):
+    """images = [(caption, QImage), ...] stacked, each as large as fits."""
+    pg.header("3D preview", datetime.now().strftime("%Y-%m-%d  %H:%M"))
+    y = HEADER_H + 20
+    pg.text(pg.left, y, pg.content_w, 18,
+            f"Box {sol.box.item_code} {sol.box.revision} — {sol.x_count} × {sol.y_count} × "
+            f"{sol.layers} layer(s), {sol.total_units} units", size=9.5, color=MUTED)
+    y += 30
+
+    cap_h, gap = 22.0, 14.0
+    area_h = pg.h - y - 52
+    slot_h = (area_h - gap * (len(images) - 1)) / len(images)
+    pg.p.setRenderHint(QPainter.SmoothPixmapTransform)
+    for caption, img in images:
+        pg.text(pg.left, y, pg.content_w, cap_h, caption, size=10, bold=True)
+        img_h_max = slot_h - cap_h
+        w = min(pg.content_w, img_h_max * img.width() / img.height())
+        h = w * img.height() / img.width()
+        pg.p.drawImage(QRectF(pg.left + (pg.content_w - w) / 2, y + cap_h, w, h), img)
+        pg.p.setPen(QPen(RULE, 0.8))
+        pg.p.drawRect(QRectF(pg.left + (pg.content_w - w) / 2, y + cap_h, w, h))
+        y += slot_h + gap
+    pg.footer(page_no, pages)
+
+
 def _make_views(geos) -> tuple[PackagingView, PackagingView, PackagingView]:
     views = []
     for geo in geos:
@@ -282,8 +308,12 @@ def _make_views(geos) -> tuple[PackagingView, PackagingView, PackagingView]:
 
 def export_solution_pdf(path: str, sol: Solution, stack: PalletStack | None,
                         product: tuple[float, float, float],
-                        product_weight_g: float | None = None) -> None:
-    """Write the PDF. Raises OSError if the file can't be created."""
+                        product_weight_g: float | None = None,
+                        views_3d: list | None = None) -> None:
+    """Write the PDF. Raises OSError if the file can't be created.
+
+    views_3d: optional [(caption, QImage), ...] from preview3d.render_export_views;
+    when given (non-empty) they are added as a final "3D preview" page."""
     writer = QPdfWriter(path)
     writer.setPageSize(QPageSize(QPageSize.A4))
     writer.setPageMargins(QMarginsF(0, 0, 0, 0))
@@ -298,7 +328,8 @@ def export_solution_pdf(path: str, sol: Solution, stack: PalletStack | None,
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.TextAntialiasing)
         pg = _Page(painter, writer.width(), writer.height())
-        pages = 3
+        views_3d = [v for v in (views_3d or []) if v[1] is not None and not v[1].isNull()]
+        pages = 4 if views_3d else 3
 
         _draw_summary_page(pg, sol, stack, product, product_weight_g, pages)
 
@@ -330,5 +361,9 @@ def export_solution_pdf(path: str, sol: Solution, stack: PalletStack | None,
                     "configured maximum height — no pallet drawings.",
                     size=10, color=MUTED, elide=False)
             pg.footer(3, pages)
+
+        if views_3d:
+            writer.newPage()
+            _draw_3d_page(pg, sol, views_3d, 4, pages)
     finally:
         painter.end()

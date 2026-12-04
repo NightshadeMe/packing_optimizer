@@ -1,4 +1,5 @@
 from PySide6.QtWidgets import (
+    QApplication,
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QGridLayout,
     QGroupBox, QLabel, QCheckBox, QComboBox, QDoubleSpinBox, QSpinBox,
     QPushButton, QScrollArea, QRadioButton, QButtonGroup,
@@ -21,10 +22,11 @@ from app.ui.pdf_export import export_solution_pdf
 from app.ui.theme import BrandHeader, DARK_BLUE, FooterLogo, GPV_PALETTE
 
 try:                                   # needs the PySide6 add-on module QtQuick3D
-    from app.ui.preview3d import Preview3DWindow
+    from app.ui.preview3d import Preview3DWindow, render_export_views
     _3D_ERROR = ""
 except Exception as _exc:              # the rest of the app must keep working without it
     Preview3DWindow = None
+    render_export_views = None
     _3D_ERROR = str(_exc)
 
 
@@ -509,14 +511,27 @@ class MainWindow(QMainWindow):
             path += ".pdf"
 
         product, weight = self._run_product
+
+        # 3D page: needs the add-on module and a working graphics driver. If it
+        # cannot be rendered the PDF is still written, just without that page.
+        views_3d, note = [], ""
+        if Preview3DWindow is not None:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                views_3d = render_export_views(sol, self._current_pallet_stack)
+            except Exception as exc:
+                note = f" (3D page skipped: {exc})"
+            finally:
+                QApplication.restoreOverrideCursor()
+
         try:
             export_solution_pdf(path, sol, self._current_pallet_stack,
-                                product, weight)
+                                product, weight, views_3d)
         except Exception as exc:   # e.g. file open in a viewer / no permission
             QMessageBox.critical(self, "PDF export failed",
                                  f"Could not write\n{path}\n\n{exc}")
             return
-        self.statusBar().showMessage(f"Exported {path}", 8000)
+        self.statusBar().showMessage(f"Exported {path}{note}", 10000)
 
     def _on_pallet_height_changed(self):
         # Recompute the pallet stack for the CURRENTLY selected box only —

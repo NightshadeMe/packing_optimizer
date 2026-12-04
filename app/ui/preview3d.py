@@ -20,8 +20,10 @@ import os
 from array import array
 from collections import deque
 
-from PySide6.QtCore import Property, QObject, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QColor, QVector3D
+from PySide6.QtCore import (
+    Property, QEventLoop, QObject, Qt, QTimer, QUrl, Signal, Slot,
+)
+from PySide6.QtGui import QColor, QImage, QVector3D
 from PySide6.QtQuick3D import QQuick3DGeometry
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import (
@@ -43,9 +45,9 @@ STYLE = {
     S3.DIV_X:   ("#DAAC07", 1.0),     # light green
     S3.DIV_Y:   ("#423F18", 1.0),     # dark green
     S3.PAD:     ("#5e4008", 0.75),   # foam: see-through so the layer below shows
-    S3.PRODUCT: ("#295b0a", 1.0),     # tint of the brand dark blue (the pure colour is lost in shaded cells)
+    S3.PRODUCT: ("#295b04", 1.0),     # tint of the brand dark blue (the pure colour is lost in shaded cells)
     S3.DECK:    ("#c9a36b", 1.0),     # wood
-    S3.PBOX:    ("#3b2e03", 1.0),
+    S3.PBOX:    ("#987607", 1.0),
 }
 
 # check-box label -> the part kinds it controls, per tab
@@ -119,6 +121,7 @@ class Viewer3DBridge(QObject):
     explodeChanged = Signal()
     sceneChanged = Signal()
     highlightChanged = Signal()
+    backgroundChanged = Signal()
     infoChanged = Signal(str)
 
     def __init__(self, parent=None):
@@ -129,8 +132,7 @@ class Viewer3DBridge(QObject):
         self._hidden: list = []
         self._explode = 0.0
         self._explode_step = 60.0
-        self._center = QVector3D(0, 0, 0)
-        self._radius = 500.0
+        self._background = "#f1f4f3"
         self._hl_geom = None
         self._hl_group = 0
         self._scene = None
@@ -159,11 +161,15 @@ class Viewer3DBridge(QObject):
 
     @Property(QVector3D, notify=sceneChanged)
     def center(self):
-        return self._center
+        return self._extent()[0]
 
     @Property(float, notify=sceneChanged)
     def radius(self):
-        return self._radius
+        return self._extent()[1]
+
+    @Property(str, notify=backgroundChanged)
+    def background(self):
+        return self._background
 
     @Property(bool, notify=highlightChanged)
     def hasHighlight(self):
@@ -177,16 +183,28 @@ class Viewer3DBridge(QObject):
     def highlightGroup(self):
         return self._hl_group
 
+    def _extent(self):
+        """(centre, radius) in scene units of everything shown INCLUDING the
+        current explode, so Fit / the presets always frame the exploded stack."""
+        sc = self._scene
+        if sc is None:
+            return QVector3D(0, 0, 0), 500.0
+        lo, hi = list(sc.min_corner), list(sc.max_corner)
+        hi[2] += self._explode * sc.explode_step * (sc.groups - 1)
+        c = to_scene(*[(a + b) / 2 for a, b in zip(lo, hi)])
+        r = 0.5 * sum((b - a) ** 2 for a, b in zip(lo, hi)) ** 0.5
+        return QVector3D(*c), r
+
     # ── python API ────────────────────────────────────────────────────────
+    def set_background(self, colour: str):
+        self._background = colour
+        self.backgroundChanged.emit()
+
     def set_scene(self, scene: S3.Scene3D):
         self._scene = scene
         self._owner_parts = {}
         for p in scene.parts:
             self._owner_parts.setdefault(p.owner, []).append(p)
-        cx, cy, cz = scene.center
-        sx, sy, sz = to_scene(cx, cy, cz)
-        self._center = QVector3D(sx, sy, sz)
-        self._radius = scene.radius
         self._explode_step = scene.explode_step
         self.clear_highlight()
         self.sceneChanged.emit()
@@ -256,6 +274,14 @@ class Viewer3DBridge(QObject):
         self._hl_group = part.group
         self.highlightChanged.emit()
         self.infoChanged.emit(f"<b>{owner.title}</b> &nbsp;·&nbsp; {owner.detail}")
+
+
+def _is_blank(img: QImage) -> bool:
+    """True if the image has (almost) a single colour — i.e. nothing rendered."""
+    step_x, step_y = max(1, img.width() // 24), max(1, img.height() // 24)
+    colours = {img.pixel(x, y) for x in range(0, img.width(), step_x)
+               for y in range(0, img.height(), step_y)}
+    return len(colours) <= 2
 
 
 class Preview3DWindow(QWidget):
@@ -483,6 +509,47 @@ class Preview3DWindow(QWidget):
         else:
             QMetaObject.invokeMethod(root, name, Qt.DirectConnection)
 
+    # ── snapshots (used by the PDF export) ────────────────────────────────
+    def set_background(self, colour: str):
+        self._bridge.set_background(colour)
+        self._quick.setClearColor(QColor(colour))
+
+    def snapshot(self, tab: str, explode_pct: int, cut_axis: str, cut_pct: int) -> QImage:
+        """Render the current content as an isometric image with the given
+        tab / explode % / cut-away (axis "Off", "X", "Y" or "Z", plane at
+        cut_pct % of that axis). The window must already be shown."""
+        self._tab_btns[tab].setChecked(True)
+        self._set_tab(tab)
+        self._explode.setValue(explode_pct)
+        self._cut_axis.setCurrentIndex(["Off", "X", "Y", "Z"].index(cut_axis))
+        self._cut_pos.setValue(cut_pct)
+        self._cut_timer.stop()
+        self._rebuild_meshes()
+        self._bridge.clear_highlight()
+        self._call_qml("setPreset", "iso")        # iso angle + fit incl. the explode
+        return self._settled_grab()
+
+    def _settled_grab(self, timeout_ms: int = 10000, blank_limit_ms: int = 4000) -> QImage:
+        """Grab the framebuffer once rendering has settled: two consecutive
+        grabs 250 ms apart are identical and not blank (works whatever the GPU).
+        Gives up early (returns the blank image) if nothing but blank frames
+        arrive for `blank_limit_ms` — i.e. 3D rendering is not working here."""
+        previous, waited, blank_ms = None, 0, 0
+        while waited < timeout_ms:
+            loop = QEventLoop()
+            QTimer.singleShot(250, loop.quit)
+            loop.exec()
+            waited += 250
+            img = self._quick.grabFramebuffer()
+            blank = img.isNull() or _is_blank(img)
+            blank_ms = blank_ms + 250 if blank else 0
+            if not blank and previous is not None and img == previous:
+                return img
+            if blank_ms >= blank_limit_ms:
+                return img
+            previous = img
+        return previous if previous is not None else QImage()
+
     def _export_png(self):
         if self._sol is None:
             return
@@ -499,3 +566,42 @@ class Preview3DWindow(QWidget):
     def closeEvent(self, event):
         self.closed.emit()
         super().closeEvent(event)
+
+
+# (title, tab, explode %, cut-away axis, cut-away %) — the 3D page of the PDF
+EXPORT_VIEWS = (
+    ("Package — isometric · explode 100 % · cut-away Z 40 %", "package", 100, "Z", 40),
+    ("Pallet — isometric · explode 75 % · no cut-away",       "pallet",   75, "Off", 100),
+)
+EXPORT_SIZE = (1500, 950)
+
+
+def render_export_views(sol, stack) -> list:
+    """Isometric renderings for the PDF: [(caption, QImage), ...].
+
+    A temporary, fully transparent window is shown for the duration (a Qt Quick
+    3D view cannot be captured while it is hidden); nothing appears on screen.
+    Raises on failure so the caller can fall back to a PDF without this page.
+    """
+    win = Preview3DWindow(None)
+    win.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint)
+    win.setWindowOpacity(0.0)
+    win.set_background("#ffffff")
+    win._quick.setFixedSize(*EXPORT_SIZE)
+    win.show()
+    try:
+        win.set_content(sol, stack)
+        out = []
+        for title, tab, explode, axis, cut in EXPORT_VIEWS:
+            if tab == "pallet" and stack is None:
+                continue
+            img = win.snapshot(tab, explode, axis, cut)
+            if img.isNull() or _is_blank(img):
+                raise RuntimeError("the 3D view did not render (no usable graphics driver?)")
+            if img.width() > EXPORT_SIZE[0] * 1.2:        # high-DPI screens: keep the PDF small
+                img = img.scaledToWidth(EXPORT_SIZE[0], Qt.SmoothTransformation)
+            out.append((title, img))
+        return out
+    finally:
+        win.close()
+        win.deleteLater()
