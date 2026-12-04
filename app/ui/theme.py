@@ -205,6 +205,19 @@ QLineEdit {{
     selection-background-color:{LIGHT_GREEN.name()}; selection-color:{WHITE.name()};
 }}
 QLineEdit:focus {{ border:1px solid {LIGHT_GREEN.name()}; }}
+QPushButton[tab="true"]:checked {{
+    background:{DARK_BLUE.name()}; color:{WHITE.name()}; border:1px solid {DARK_BLUE.name()};
+    font-weight:bold;
+}}
+QPushButton[tab="true"]:checked:disabled {{ background:{DISABLED.name()}; }}
+QSlider::groove:horizontal {{ height:4px; background:{RULE.name()}; border-radius:2px; }}
+QSlider::sub-page:horizontal {{ background:{LIGHT_GREEN.name()}; border-radius:2px; }}
+QSlider::handle:horizontal {{
+    background:{WHITE.name()}; border:2px solid {LIGHT_GREEN.name()};
+    width:12px; height:12px; margin:-6px 0; border-radius:8px;
+}}
+QSlider::handle:horizontal:disabled {{ border-color:{DISABLED.name()}; }}
+
 QComboBox QAbstractItemView {{
     background:{WHITE.name()}; color:{DARK_BLUE.name()};
     selection-background-color:{TINT_GREEN.name()}; selection-color:{DARK_BLUE.name()};

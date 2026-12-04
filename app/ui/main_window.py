@@ -20,6 +20,13 @@ from app.ui.materials_dialog import MaterialsDialog
 from app.ui.pdf_export import export_solution_pdf
 from app.ui.theme import BrandHeader, DARK_BLUE, FooterLogo, GPV_PALETTE
 
+try:                                   # needs the PySide6 add-on module QtQuick3D
+    from app.ui.preview3d import Preview3DWindow
+    _3D_ERROR = ""
+except Exception as _exc:              # the rest of the app must keep working without it
+    Preview3DWindow = None
+    _3D_ERROR = str(_exc)
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -29,6 +36,7 @@ class MainWindow(QMainWindow):
         self._current_solution: Solution | None = None
         self._solutions: list[Solution] = []
         self._current_pallet_stack: PalletStack | None = None
+        self._preview = None            # 3D preview window, created on first use
         # Product inputs of the last optimizer run — the PDF must describe what
         # the shown solutions were calculated for, not whatever the spin boxes
         # have been changed to since.
@@ -267,7 +275,8 @@ class MainWindow(QMainWindow):
 
     def _build_action_bar(self, parent_layout):
         """Always-visible bar under the scrolling panel."""
-        self._export_btn = QPushButton("📄  Export solution to PDF")
+        top_row = QHBoxLayout()
+        self._export_btn = QPushButton("📄  Export PDF")
         self._export_btn.setMinimumHeight(36)
         self._export_btn.setProperty("accent", "dark")      # styled in ui/theme.py
         self._export_btn.setToolTip(
@@ -276,7 +285,24 @@ class MainWindow(QMainWindow):
             "(box + pallet, top/front/side).")
         self._export_btn.setEnabled(False)   # enabled once a solution is selected
         self._export_btn.clicked.connect(self._export_pdf)
-        parent_layout.addWidget(self._export_btn)
+        top_row.addWidget(self._export_btn, stretch=1)
+
+        self._preview_btn = QPushButton("🧊  3D Preview")
+        self._preview_btn.setMinimumHeight(36)
+        self._preview_btn.setProperty("accent", "dark")
+        if Preview3DWindow is None:
+            self._preview_btn.setToolTip(
+                "3D preview is unavailable: the PySide6 add-on module QtQuick3D "
+                f"could not be loaded ({_3D_ERROR}).\nInstall the full package: "
+                "pip install PySide6")
+            self._preview_btn.setEnabled(False)
+        else:
+            self._preview_btn.setToolTip(
+                "Open an interactive 3D view of the selected solution (box and pallet).")
+            self._preview_btn.setEnabled(False)   # enabled once a solution is selected
+        self._preview_btn.clicked.connect(self._open_preview)
+        top_row.addWidget(self._preview_btn, stretch=1)
+        parent_layout.addLayout(top_row)
 
         row = QHBoxLayout()
         self._materials_btn = QPushButton()
@@ -412,6 +438,7 @@ class MainWindow(QMainWindow):
             # keeps redrawing a solution that is no longer in the results.
             self._current_solution = None
             self._export_btn.setEnabled(False)
+            self._preview_btn.setEnabled(False)
             for v in (self._view_top, self._view_front, self._view_side):
                 v.clear_view()
             self._update_pallet_views()   # clears the pallet views too
@@ -430,8 +457,42 @@ class MainWindow(QMainWindow):
     def _on_solution_selected(self, sol: Solution):
         self._current_solution = sol
         self._export_btn.setEnabled(True)
+        self._preview_btn.setEnabled(Preview3DWindow is not None)
         draw_solution(sol, self._view_top, self._view_front, self._view_side)
         self._update_pallet_views()
+
+    # ── 3D preview ────────────────────────────────────────────────────────────
+
+    def _open_preview(self):
+        sol = self._current_solution
+        if sol is None or Preview3DWindow is None:
+            return
+        if self._preview is None:
+            try:
+                self._preview = Preview3DWindow(self)
+            except Exception as exc:       # e.g. no usable OpenGL/D3D on this machine
+                QMessageBox.critical(
+                    self, "3D preview unavailable",
+                    f"The 3D view could not be started:\n\n{exc}")
+                return
+        self._preview.set_content(sol, self._current_pallet_stack)
+        self._preview.show()
+        self._preview.raise_()
+        self._preview.activateWindow()
+
+    def _refresh_preview(self):
+        """If the 3D window is open, show the currently selected solution."""
+        if self._preview is None or not self._preview.isVisible():
+            return
+        if self._current_solution is None:
+            self._preview.close()
+            return
+        self._preview.set_content(self._current_solution, self._current_pallet_stack)
+
+    def closeEvent(self, event):
+        if self._preview is not None:
+            self._preview.close()
+        super().closeEvent(event)
 
     # ── PDF export ────────────────────────────────────────────────────────────
 
@@ -463,6 +524,10 @@ class MainWindow(QMainWindow):
         self._update_pallet_views()
 
     def _update_pallet_views(self):
+        self._draw_pallet_views()
+        self._refresh_preview()            # keep an open 3D window in step
+
+    def _draw_pallet_views(self):
         if self._current_solution is None:
             for v in (self._view_pallet_top, self._view_pallet_front, self._view_pallet_side):
                 v.clear_view()
